@@ -118,7 +118,7 @@ This document describes the architecture for a centralized, dynamic, per-user po
 │  │  • DynamoDB: GroupPermissions table + ActiveSessions table          │  │
 │  │  • SQS: Rule update queue (serialization)                           │  │
 │  │  • Lambda: Connect Handler, Rule Writer, Cleanup                    │  │
-│  │  • EventBridge: 5-minute cleanup schedule                           │  │
+│  │  • EventBridge: 1-minute cleanup/provisioning schedule                │  │
 │  │  • CloudWatch: Logs, metrics, alarms                                │  │
 │  └────────────────────────────────────────────────────────────────────┘  │
 └──────────────────────────────────────────────────────────────────────────┘
@@ -469,11 +469,11 @@ Atomic counter for generating unique Suricata rule SIDs.
 - No lost updates or race conditions
 - Batching multiple changes into a single UpdateRuleGroup call (efficiency)
 
-#### 4.6.3 Cleanup Lambda
+#### 4.6.3 Cleanup & Provisioning Lambda
 
-**Trigger:** EventBridge scheduled rule (every 5 minutes)
+**Trigger:** EventBridge scheduled rule (every 1 minute)
 **Timeout:** 120 seconds
-**Purpose:** Remove rules for disconnected users
+**Purpose:** Provision rules for newly connected users (assign IPs) and remove rules for disconnected users
 
 **Flow:**
 
@@ -657,7 +657,7 @@ Connection times out on client side
    │             │ terminated    │               │              │               │
    │             │               │               │              │               │
    │             │               │ 3.Trigger     │              │               │
-   │             │               │ (every 5 min) │              │               │
+   │             │               │ (every 1 min) │              │               │
    │             │               │──────────────▶│              │               │
    │             │               │               │              │               │
    │             │               │               │ 4.Describe   │              │
@@ -729,7 +729,7 @@ SIDs are recycled when rules are removed. The counter wraps around or resets dai
 | Threat | Mitigation |
 |--------|-----------|
 | User spoofs another user's IP | Not possible — Client VPN assigns IPs; users cannot choose |
-| Stale rules after disconnect | Cleanup Lambda runs every 5 min; DynamoDB TTL at 12 hours; monthly reconciliation |
+| Stale rules after disconnect | Cleanup Lambda runs every 1 min; DynamoDB TTL at 12 hours; monthly reconciliation |
 | Lambda failure leaves rules in place | Acceptable (user still authenticated); cleanup catches it next cycle |
 | Lambda failure prevents rule creation | User has no access (fail-closed); retry via SQS DLQ |
 | Unauthorized rule modification | IAM restricts NFW UpdateRuleGroup to Rule Writer Lambda role only |
@@ -792,7 +792,7 @@ SIDs are recycled when rules are removed. The counter wraps around or resets dai
    ```
    aws ec2 terminate-client-vpn-connections --client-vpn-endpoint-id cvpn-xxx --connection-id cvpn-connection-xxx
    ```
-2. Cleanup Lambda will detect terminated session within 5 minutes and remove rules
+2. Cleanup Lambda will detect terminated session within 1-2 minutes and remove rules
 3. For immediate rule removal: manually trigger Cleanup Lambda
 
 **Permanent revocation:**
