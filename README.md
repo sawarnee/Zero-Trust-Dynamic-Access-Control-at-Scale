@@ -4,8 +4,6 @@ A CloudFormation-based solution demonstrating **granular port-level access contr
 
 ## Architecture
 
-![Architecture Overview](docs/architecture-diagram.md)
-
 > See [docs/architecture-diagram.md](docs/architecture-diagram.md) for the full architecture diagram with traffic flows, CIDR allocation, and access control matrix (rendered natively by GitHub as Mermaid diagrams).
 
 ```
