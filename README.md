@@ -51,30 +51,7 @@ Remote Users ──► Client VPN (TGW, No SNAT) ──► Transit Gateway ─�
 - AWS Account with permissions to create VPC, TGW, Client VPN, Network Firewall, Lambda, DynamoDB, ACM PCA
 - AWS CLI v2 configured with appropriate credentials
 - Region: `ap-south-1` (Mumbai) — adjust parameters for other regions
-- Python 3.12 (for Lambda layer build)
 - OpenVPN-compatible client (AWS VPN Client, Tunnelblick, or OpenVPN Connect)
-
-### Build the Lambda Layer
-
-The certificate generator Lambda requires the Python `cryptography` library as a Lambda Layer:
-
-```bash
-mkdir -p lambda-layer/python && cd lambda-layer
-
-pip install \
-  --platform manylinux2014_x86_64 \
-  --target python \
-  --implementation cp \
-  --python-version 3.12 \
-  --only-binary=:all: \
-  cryptography
-
-zip -r cryptography-layer.zip python/
-
-# Upload to S3 (replace ACCOUNT_ID)
-aws s3 mb s3://poc-lambda-layers-ACCOUNT_ID --region ap-south-1
-aws s3 cp cryptography-layer.zip s3://poc-lambda-layers-ACCOUNT_ID/cryptography-layer.zip
-```
 
 ## Deployment
 
@@ -110,15 +87,15 @@ See [docs/saml-setup-guide.md](docs/saml-setup-guide.md) for creating the IAM SA
 mkdir -p ~/poc-clientvpn && cd ~/poc-clientvpn
 
 aws secretsmanager get-secret-value \
-  --secret-id POC-ClientVPN/ClientCertificate \
+  --secret-id POC-DynAccess/ClientCert \
   --query SecretString --output text > client-cert.pem
 
 aws secretsmanager get-secret-value \
-  --secret-id POC-ClientVPN/ClientPrivateKey \
+  --secret-id POC-DynAccess/ClientKey \
   --query SecretString --output text > client-key.pem
 
 aws secretsmanager get-secret-value \
-  --secret-id POC-ClientVPN/CACertificateChain \
+  --secret-id POC-DynAccess/CAChain \
   --query SecretString --output text > ca-chain.pem
 ```
 
@@ -145,17 +122,23 @@ echo "</key>" >> client-config.ovpn
 
 ### 3. Connect & Test
 
-Connect using AWS VPN Client, Tunnelblick, or OpenVPN Connect, then verify:
+Connect using AWS VPN Client, Tunnelblick, or OpenVPN Connect, then verify port access using the `WorkloadEC2PrivateIp` from the stack outputs:
 
 ```bash
+# Get the target EC2 IP from stack outputs
+TARGET_IP=$(aws cloudformation describe-stacks \
+  --stack-name NHA-CVPN-ANF \
+  --query "Stacks[0].Outputs[?OutputKey=='WorkloadEC2PrivateIp'].OutputValue" \
+  --output text)
+
 # Developer (10.200.0.x) — should connect
-telnet 10.100.1.100 22    # ✅ SSH allowed
-telnet 10.100.1.100 443   # ✅ HTTPS allowed
-telnet 10.100.1.100 5432  # ❌ PostgreSQL blocked
+nc -zv -w 10 $TARGET_IP 22    # ✅ SSH allowed
+nc -zv -w 10 $TARGET_IP 443   # ✅ HTTPS allowed
+nc -zv -w 10 $TARGET_IP 5432  # ❌ PostgreSQL blocked
 
 # DBA (10.200.1.x) — should connect
-telnet 10.100.1.100 5432  # ✅ PostgreSQL allowed
-telnet 10.100.1.100 22    # ❌ SSH blocked
+nc -zv -w 10 $TARGET_IP 5432  # ✅ PostgreSQL allowed
+nc -zv -w 10 $TARGET_IP 22    # ❌ SSH blocked
 ```
 
 See [docs/testing-guide.md](docs/testing-guide.md) for the complete testing walkthrough.

@@ -21,7 +21,7 @@ aws cloudformation describe-stacks \
 
 Note down:
 - `ClientVpnEndpointId` (e.g., `cvpn-endpoint-0abc123...`)
-- `WorkloadEC2PrivateIp` (should be `10.100.1.100`)
+- `WorkloadEC2PrivateIp` (the dynamically assigned IP of the target EC2 instance)
 
 ---
 
@@ -32,19 +32,19 @@ mkdir -p ~/poc-clientvpn && cd ~/poc-clientvpn
 
 # Client certificate
 aws secretsmanager get-secret-value \
-  --secret-id POC-ClientVPN/ClientCertificate \
+  --secret-id POC-DynAccess/ClientCert \
   --region ap-south-1 \
   --query SecretString --output text > client-cert.pem
 
 # Client private key
 aws secretsmanager get-secret-value \
-  --secret-id POC-ClientVPN/ClientPrivateKey \
+  --secret-id POC-DynAccess/ClientKey \
   --region ap-south-1 \
   --query SecretString --output text > client-key.pem
 
 # CA certificate chain
 aws secretsmanager get-secret-value \
-  --secret-id POC-ClientVPN/CACertificateChain \
+  --secret-id POC-DynAccess/CAChain \
   --region ap-south-1 \
   --query SecretString --output text > ca-chain.pem
 
@@ -52,7 +52,7 @@ aws secretsmanager get-secret-value \
 wc -l client-cert.pem client-key.pem ca-chain.pem
 ```
 
-**Console alternative:** Open Secrets Manager in the AWS Console → click each secret → "Retrieve secret value" → "Plaintext" tab → copy content into files manually.
+**Console alternative:** Open Secrets Manager in the AWS Console → search for secrets starting with `POC-DynAccess/` → click each secret → "Retrieve secret value" → "Plaintext" tab → copy content into files manually.
 
 ---
 
@@ -129,6 +129,8 @@ netstat -rn | grep 10.100
 
 ## Step 6: Test Port Connectivity
 
+> **Note:** The target EC2 IP is dynamically assigned. Use the `WorkloadEC2PrivateIp` value from Step 1 instead of `10.100.1.x` in the commands below. The seed data configures rules for the `10.100.1.0/24` subnet, so any IP in that range will be covered.
+
 ### Install test tools (one-time)
 
 ```bash
@@ -200,7 +202,7 @@ curl -v --connect-timeout 10 -k https://10.100.1.100
 
 ```bash
 aws logs filter-log-events \
-  --log-group-name /aws/networkfirewall/poc-alerts \
+  --log-group-name /aws/networkfirewall/POC-alerts \
   --region ap-south-1 \
   --start-time $(date -v-1H +%s000) \
   --query 'events[*].message' \
@@ -211,18 +213,18 @@ aws logs filter-log-events \
 
 ```bash
 aws logs filter-log-events \
-  --log-group-name /aws/networkfirewall/poc-flows \
+  --log-group-name /aws/networkfirewall/POC-flows \
   --region ap-south-1 \
   --start-time $(date -v-1H +%s000) \
   --query 'events[*].message' \
   --output text | python3 -m json.tool
 ```
 
-### DynamoDB Connection Audit
+### DynamoDB Active Sessions
 
 ```bash
 aws dynamodb scan \
-  --table-name ClientVPN-UserIPMapping \
+  --table-name POC-ActiveSessions \
   --region ap-south-1 \
   --output table
 ```
@@ -231,7 +233,7 @@ aws dynamodb scan \
 
 ```bash
 aws logs filter-log-events \
-  --log-group-name /aws/clientvpn/poc-endpoint \
+  --log-group-name /aws/clientvpn/POC-endpoint \
   --region ap-south-1 \
   --start-time $(date -v-1H +%s000) \
   --query 'events[*].message' \

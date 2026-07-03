@@ -150,9 +150,9 @@ graph LR
 
 ```mermaid
 graph TD
-    RootCA["🔐 ACM Private CA (Root)<br/>CN: POC-ClientVPN-RootCA<br/>Validity: 10 years"]
-    ServerCert["📄 Server Certificate<br/>CN: server.poc-clientvpn.internal<br/>Used by: Client VPN Endpoint"]
-    ClientCert["📄 Client Certificate<br/>CN: client.poc-clientvpn.internal<br/>Used by: VPN Clients"]
+    RootCA["🔐 ACM Private CA (Root)<br/>CN: DynamicAccess-RootCA<br/>Validity: 10 years"]
+    ServerCert["📄 Server Certificate<br/>CN: server.dynaccess.internal<br/>Used by: Client VPN Endpoint"]
+    ClientCert["📄 Client Certificate<br/>CN: client.dynaccess.internal<br/>Used by: VPN Clients"]
 
     RootCA -->|"Issues"| ServerCert
     RootCA -->|"Issues"| ClientCert
