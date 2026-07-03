@@ -29,20 +29,18 @@ Remote Users ──► Client VPN (TGW, No SNAT) ──► Transit Gateway ─�
 ## Repository Structure
 
 ```
-├── cloudformation-clientvpn-tgw-firewall.yaml   # Main CloudFormation template (POC - static rules)
-├── cfn-dynamic-port-access.yaml                 # Production-ready template (dynamic per-user rules)
+├── cfn-dynamic-port-access.yaml       # CloudFormation template (SAML + mutual cert, dynamic rules)
 ├── docs/
-│   ├── architecture-diagram.md                  # Architecture diagrams (Mermaid)
-│   ├── design-document.md                       # Detailed design document
-│   ├── cost-breakdown.md                        # Monthly cost estimates
-│   ├── testing-guide.md                         # CLI-based testing guide
-│   ├── testing-guide-console.md                 # Console/GUI-based testing guide
-│   ├── saml-setup-guide.md                      # SAML IdP configuration guide
-│   └── saml-setup-detailed.md                   # Step-by-step SAML setup with screenshots
+│   ├── architecture-diagram.md        # Architecture diagrams (Mermaid — rendered by GitHub)
+│   ├── design-document.md             # Detailed design document
+│   ├── cost-breakdown.md              # Monthly cost estimates and optimization options
+│   ├── testing-guide.md               # End-to-end testing walkthrough
+│   └── saml-setup-guide.md            # IAM Identity Center SAML configuration
 ├── admin-ui/
-│   ├── cfn-admin-api.yaml                       # Admin API CloudFormation template
-│   └── index.html                               # Admin UI for managing group permissions
+│   ├── cfn-admin-api.yaml             # Admin API CloudFormation template
+│   └── index.html                     # Admin UI for managing group permissions
 ├── .gitignore
+├── CONTRIBUTING.md
 ├── LICENSE
 └── README.md
 ```
@@ -79,27 +77,29 @@ aws s3 cp cryptography-layer.zip s3://poc-lambda-layers-ACCOUNT_ID/cryptography-
 
 ## Deployment
 
-### Quick Deploy (POC — Static Rules)
+### Deploy (Certificate-Only Auth)
 
 ```bash
 aws cloudformation create-stack \
   --stack-name NHA-CVPN-ANF \
-  --template-body file://cloudformation-clientvpn-tgw-firewall.yaml \
+  --template-body file://cfn-dynamic-port-access.yaml \
   --capabilities CAPABILITY_NAMED_IAM \
   --region ap-south-1
 ```
 
-### Production Deploy (Dynamic Per-User Rules)
+### Deploy with SAML (Certificate + Federated Auth)
 
 ```bash
 aws cloudformation create-stack \
-  --stack-name NHA-CVPN-ANF-Dynamic \
+  --stack-name NHA-CVPN-ANF \
   --template-body file://cfn-dynamic-port-access.yaml \
   --capabilities CAPABILITY_NAMED_IAM \
   --parameters \
     ParameterKey=SAMLProviderArn,ParameterValue=arn:aws:iam::ACCOUNT_ID:saml-provider/ClientVPN-IdP \
   --region ap-south-1
 ```
+
+See [docs/saml-setup-guide.md](docs/saml-setup-guide.md) for creating the IAM SAML provider.
 
 ## Post-Deployment
 
@@ -193,10 +193,8 @@ aws cloudformation delete-stack --stack-name NHA-CVPN-ANF --region ap-south-1
 | [Architecture Diagram](docs/architecture-diagram.md) | Visual architecture with Mermaid diagrams |
 | [Design Document](docs/design-document.md) | Detailed design, data flows, capacity planning |
 | [Cost Breakdown](docs/cost-breakdown.md) | Per-component cost analysis and optimization |
-| [Testing Guide (CLI)](docs/testing-guide.md) | Step-by-step testing with AWS CLI |
-| [Testing Guide (Console)](docs/testing-guide-console.md) | Console/GUI-based testing for non-CLI users |
+| [Testing Guide](docs/testing-guide.md) | End-to-end testing walkthrough |
 | [SAML Setup Guide](docs/saml-setup-guide.md) | IAM Identity Center SAML configuration |
-| [SAML Setup (Detailed)](docs/saml-setup-detailed.md) | Detailed step-by-step with every field |
 
 ## License
 
