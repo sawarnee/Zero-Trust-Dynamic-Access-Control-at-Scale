@@ -37,6 +37,7 @@ Remote Users ──► Client VPN (TGW, No SNAT) ──► Transit Gateway ─�
 │   ├── testing-guide.md               # End-to-end testing walkthrough
 │   └── saml-setup-guide.md            # IAM Identity Center SAML configuration
 ├── admin-ui/
+│   ├── README.md                      # Admin panel deployment and usage guide
 │   ├── cfn-admin-api.yaml             # Admin API CloudFormation template
 │   └── index.html                     # Admin UI for managing group permissions
 ├── .gitignore
@@ -159,6 +160,37 @@ telnet 10.100.1.100 22    # ❌ SSH blocked
 
 See [docs/testing-guide.md](docs/testing-guide.md) for the complete testing walkthrough.
 
+## Admin UI — Managing Group Permissions
+
+The `admin-ui/` folder contains a web-based Admin Panel for the security team to manage per-group access rules without directly editing DynamoDB.
+
+**What it provides:**
+- View, create, and delete user groups
+- Add or remove port-level access rules per group (destination IP/CIDR + ports + protocol)
+- Changes are immediately persisted to the `GroupPermissions` DynamoDB table
+- New rules take effect on the user's next VPN connection
+
+**Quick start:**
+
+```bash
+# 1. Deploy the Admin API stack
+aws cloudformation create-stack \
+  --stack-name NHA-CVPN-AdminAPI \
+  --template-body file://admin-ui/cfn-admin-api.yaml \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameters ParameterKey=GroupPermissionsTableName,ParameterValue=POC-GroupPermissions \
+  --region ap-south-1
+
+# 2. Get the API URL
+aws cloudformation describe-stacks \
+  --stack-name NHA-CVPN-AdminAPI \
+  --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text
+
+# 3. Open admin-ui/index.html in a browser, paste the API URL, click Connect
+```
+
+See [admin-ui/README.md](admin-ui/README.md) for full deployment and usage details.
+
 ## Access Control Matrix
 
 | Source Group | SSH (22) | HTTP (80) | HTTPS (443) | PostgreSQL (5432) | MySQL (3306) | RDP (3389) |
@@ -195,6 +227,7 @@ aws cloudformation delete-stack --stack-name NHA-CVPN-ANF --region ap-south-1
 | [Cost Breakdown](docs/cost-breakdown.md) | Per-component cost analysis and optimization |
 | [Testing Guide](docs/testing-guide.md) | End-to-end testing walkthrough |
 | [SAML Setup Guide](docs/saml-setup-guide.md) | IAM Identity Center SAML configuration |
+| [Admin UI Guide](admin-ui/README.md) | Admin panel deployment and usage |
 
 ## License
 
