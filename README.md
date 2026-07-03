@@ -174,11 +174,14 @@ See [admin-ui/README.md](admin-ui/README.md) for full deployment and usage detai
 
 ## Access Control Matrix
 
-| Source Group | SSH (22) | HTTP (80) | HTTPS (443) | PostgreSQL (5432) | MySQL (3306) | RDP (3389) |
+| SAML Group | SSH (22) | HTTP (80) | HTTPS (443) | PostgreSQL (5432) | MySQL (3306) | RDP (3389) |
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|
-| Developers (10.200.0.0/24) | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ |
-| DBAdmins (10.200.1.0/24) | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ |
-| Any other | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Developers | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ |
+| DBAdmins | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ |
+| Developers + DBAdmins (multi-group) | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| No matching rules | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+
+> Access is determined by SAML group membership, not by IP range. Users get dynamic IPs; per-user firewall rules are created at connect time based on their group permissions.
 
 ## Cost Estimate
 
