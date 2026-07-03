@@ -1,0 +1,282 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Admin API for VPN Access Control - manages GroupPermissions DynamoDB table.
+  Deploy this in the same account as the main VPN infrastructure.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: POC
+
+  GroupPermissionsTableName:
+    Type: String
+    Default: POC-GroupPermissions
+    Description: Name of the existing GroupPermissions DynamoDB table
+
+Resources:
+
+  # API Gateway
+  AdminApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub ${Environment}-VPNAccessControl-API
+      Description: Admin API for managing VPN group permissions
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  # /groups resource
+  GroupsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref AdminApi
+      ParentId: !GetAtt AdminApi.RootResourceId
+      PathPart: groups
+
+  # /groups/{groupName} resource
+  GroupNameResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref AdminApi
+      ParentId: !Ref GroupsResource
+      PathPart: '{groupName}'
+
+  # Lambda Role
+  AdminLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Environment}-AdminAPI-Role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:Scan
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:UpdateItem
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${GroupPermissionsTableName}
+
+  # Lambda Function
+  AdminLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${Environment}-AdminAPI
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 30
+      Role: !GetAtt AdminLambdaRole.Arn
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref GroupPermissionsTableName
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import os
+
+          ddb = boto3.resource('dynamodb')
+          table = ddb.Table(os.environ['TABLE_NAME'])
+
+          def lambda_handler(event, context):
+              method = event.get('httpMethod', '')
+              path = event.get('resource', '')
+              path_params = event.get('pathParameters') or {}
+              headers = {
+                  'Content-Type': 'application/json',
+                  'Access-Control-Allow-Origin': '*',
+                  'Access-Control-Allow-Headers': 'Content-Type,x-api-key',
+                  'Access-Control-Allow-Methods': 'GET,PUT,DELETE,OPTIONS'
+              }
+
+              try:
+                  # GET /groups - list all groups
+                  if method == 'GET' and path == '/groups':
+                      result = table.scan()
+                      groups = []
+                      for item in result.get('Items', []):
+                          groups.append({
+                              'group_name': item['group_name'],
+                              'permissions': item.get('permissions', '[]'),
+                              'description': item.get('description', '')
+                          })
+                      return {'statusCode': 200, 'headers': headers, 'body': json.dumps({'groups': groups})}
+
+                  # GET /groups/{groupName} - get single group
+                  elif method == 'GET' and path == '/groups/{groupName}':
+                      group_name = path_params.get('groupName', '')
+                      result = table.get_item(Key={'group_name': group_name})
+                      if 'Item' not in result:
+                          return {'statusCode': 404, 'headers': headers, 'body': json.dumps({'error': 'Group not found'})}
+                      item = result['Item']
+                      return {'statusCode': 200, 'headers': headers, 'body': json.dumps({
+                          'group_name': item['group_name'],
+                          'permissions': item.get('permissions', '[]'),
+                          'description': item.get('description', '')
+                      })}
+
+                  # PUT /groups/{groupName} - create or update group
+                  elif method == 'PUT' and path == '/groups/{groupName}':
+                      group_name = path_params.get('groupName', '')
+                      body = json.loads(event.get('body', '{}'))
+                      permissions = body.get('permissions', [])
+                      description = body.get('description', '')
+
+                      # Validate permissions format
+                      if isinstance(permissions, list):
+                          permissions_str = json.dumps(permissions)
+                      else:
+                          permissions_str = permissions
+
+                      table.put_item(Item={
+                          'group_name': group_name,
+                          'permissions': permissions_str,
+                          'description': description
+                      })
+                      return {'statusCode': 200, 'headers': headers, 'body': json.dumps({'message': 'Group saved', 'group_name': group_name})}
+
+                  # DELETE /groups/{groupName} - delete group
+                  elif method == 'DELETE' and path == '/groups/{groupName}':
+                      group_name = path_params.get('groupName', '')
+                      table.delete_item(Key={'group_name': group_name})
+                      return {'statusCode': 200, 'headers': headers, 'body': json.dumps({'message': 'Group deleted', 'group_name': group_name})}
+
+                  # OPTIONS - CORS preflight
+                  elif method == 'OPTIONS':
+                      return {'statusCode': 200, 'headers': headers, 'body': ''}
+
+                  else:
+                      return {'statusCode': 400, 'headers': headers, 'body': json.dumps({'error': 'Invalid request'})}
+
+              except Exception as e:
+                  print(f"Error: {e}")
+                  return {'statusCode': 500, 'headers': headers, 'body': json.dumps({'error': str(e)})}
+
+  # Lambda Permission for API Gateway
+  AdminLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt AdminLambda.Arn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${AdminApi}/*
+
+  # Methods - GET /groups
+  GetGroupsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref AdminApi
+      ResourceId: !Ref GroupsResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AdminLambda.Arn}/invocations
+
+  # Methods - OPTIONS /groups (CORS)
+  OptionsGroupsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref AdminApi
+      ResourceId: !Ref GroupsResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AdminLambda.Arn}/invocations
+
+  # Methods - GET /groups/{groupName}
+  GetGroupMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref AdminApi
+      ResourceId: !Ref GroupNameResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AdminLambda.Arn}/invocations
+
+  # Methods - PUT /groups/{groupName}
+  PutGroupMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref AdminApi
+      ResourceId: !Ref GroupNameResource
+      HttpMethod: PUT
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AdminLambda.Arn}/invocations
+
+  # Methods - DELETE /groups/{groupName}
+  DeleteGroupMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref AdminApi
+      ResourceId: !Ref GroupNameResource
+      HttpMethod: DELETE
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AdminLambda.Arn}/invocations
+
+  # Methods - OPTIONS /groups/{groupName} (CORS)
+  OptionsGroupNameMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref AdminApi
+      ResourceId: !Ref GroupNameResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AdminLambda.Arn}/invocations
+
+  # Deployment
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - GetGroupsMethod
+      - GetGroupMethod
+      - PutGroupMethod
+      - DeleteGroupMethod
+      - OptionsGroupsMethod
+      - OptionsGroupNameMethod
+    Properties:
+      RestApiId: !Ref AdminApi
+
+  # Stage
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref AdminApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: prod
+
+Outputs:
+  ApiUrl:
+    Value: !Sub https://${AdminApi}.execute-api.${AWS::Region}.amazonaws.com/prod
+    Description: Admin API URL - use this in the Admin UI
+
+  AdminUIInstructions:
+    Value: "Open admin-ui/index.html in a browser, paste the API URL, and click Connect"
+    Description: How to use the Admin UI

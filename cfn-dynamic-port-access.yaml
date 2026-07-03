@@ -1,0 +1,1956 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Dynamic Port-Based Per-User Access Control via AWS Client VPN + TGW + Network Firewall.
+  Single endpoint, SAML-ready, dynamic Suricata rules managed by Lambda.
+  WARNING: ACM Private CA costs ~$400/month. Delete stack after testing.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: POC
+    Description: Environment name prefix
+
+  AvailabilityZone1:
+    Type: String
+    Default: ap-south-1a
+
+  AvailabilityZone2:
+    Type: String
+    Default: ap-south-1b
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+  EC2KeyPairName:
+    Type: String
+    Default: ''
+    Description: Optional EC2 Key Pair name for SSH access. Leave empty for SSM-only access.
+
+  SAMLProviderArn:
+    Type: String
+    Default: ''
+    Description: ARN of IAM SAML Identity Provider for federated auth. Leave empty for cert-only auth.
+
+Conditions:
+  HasKeyPair: !Not [!Equals [!Ref EC2KeyPairName, '']]
+  HasSAML: !Not [!Equals [!Ref SAMLProviderArn, '']]
+
+Resources:
+
+  # ===========================================================================
+  # PHASE 1: PKI INFRASTRUCTURE
+  # ===========================================================================
+
+  RootCA:
+    Type: AWS::ACMPCA::CertificateAuthority
+    Properties:
+      Type: ROOT
+      KeyAlgorithm: RSA_2048
+      SigningAlgorithm: SHA256WITHRSA
+      Subject:
+        CommonName: DynamicAccess-RootCA
+        Organization: POC-Organization
+        Country: IN
+        State: Maharashtra
+      RevocationConfiguration:
+        CrlConfiguration:
+          Enabled: false
+      UsageMode: GENERAL_PURPOSE
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-DynamicAccess-RootCA
+
+  RootCACertificate:
+    Type: AWS::ACMPCA::Certificate
+    Properties:
+      CertificateAuthorityArn: !Ref RootCA
+      CertificateSigningRequest: !GetAtt RootCA.CertificateSigningRequest
+      SigningAlgorithm: SHA256WITHRSA
+      TemplateArn: arn:aws:acm-pca:::template/RootCACertificate/V1
+      Validity:
+        Type: YEARS
+        Value: 10
+
+  RootCAActivation:
+    Type: AWS::ACMPCA::CertificateAuthorityActivation
+    Properties:
+      CertificateAuthorityArn: !Ref RootCA
+      Certificate: !GetAtt RootCACertificate.Certificate
+      Status: ACTIVE
+
+  CertGeneratorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Environment}-DynCertGenerator-Role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: CertGeneratorPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - acm-pca:IssueCertificate
+                  - acm-pca:GetCertificate
+                  - acm-pca:GetCertificateAuthorityCertificate
+                  - acm-pca:DescribeCertificateAuthority
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - acm:ImportCertificate
+                  - acm:AddTagsToCertificate
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - secretsmanager:CreateSecret
+                  - secretsmanager:PutSecretValue
+                  - secretsmanager:DeleteSecret
+                  - secretsmanager:DescribeSecret
+                Resource: '*'
+
+  CertGeneratorLambda:
+    Type: AWS::Lambda::Function
+    DependsOn: RootCAActivation
+    Properties:
+      FunctionName: !Sub ${Environment}-CertGenerator
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 300
+      MemorySize: 256
+      Role: !GetAtt CertGeneratorRole.Arn
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import time
+          import subprocess
+          import tempfile
+          import os
+          import urllib.request
+
+          SUCCESS = "SUCCESS"
+          FAILED = "FAILED"
+
+          def send_response(event, context, status, data):
+              response_body = json.dumps({
+                  "Status": status,
+                  "Reason": f"See CloudWatch Log Stream: {context.log_stream_name}",
+                  "PhysicalResourceId": context.log_stream_name,
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "NoEcho": False,
+                  "Data": data or {}
+              })
+              req = urllib.request.Request(
+                  event["ResponseURL"],
+                  data=response_body.encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+                  method="PUT"
+              )
+              urllib.request.urlopen(req)
+
+          acm_pca = boto3.client('acm-pca')
+          acm = boto3.client('acm')
+          secrets = boto3.client('secretsmanager')
+
+          def generate_key_and_csr(common_name):
+              tmp_dir = tempfile.mkdtemp()
+              key_file = os.path.join(tmp_dir, 'key.pem')
+              csr_file = os.path.join(tmp_dir, 'csr.pem')
+              subprocess.run(
+                  ['openssl', 'genrsa', '-out', key_file, '2048'],
+                  check=True, capture_output=True
+              )
+              subject = f'/CN={common_name}/O=POC-Organization/C=IN'
+              subprocess.run(
+                  ['openssl', 'req', '-new', '-key', key_file, '-out', csr_file, '-subj', subject],
+                  check=True, capture_output=True
+              )
+              with open(key_file, 'r') as f:
+                  private_key_pem = f.read()
+              with open(csr_file, 'r') as f:
+                  csr_pem = f.read()
+              os.remove(key_file)
+              os.remove(csr_file)
+              os.rmdir(tmp_dir)
+              return private_key_pem, csr_pem
+
+          def wait_for_ca_active(ca_arn, max_wait=120):
+              """Wait for CA to be fully active before issuing certificates."""
+              for i in range(max_wait // 5):
+                  try:
+                      resp = acm_pca.describe_certificate_authority(
+                          CertificateAuthorityArn=ca_arn
+                      )
+                      status = resp['CertificateAuthority']['Status']
+                      print(f"CA status: {status}")
+                      if status == 'ACTIVE':
+                          return True
+                  except Exception as e:
+                      print(f"Error checking CA status: {e}")
+                  time.sleep(5)
+              return False
+
+          def lambda_handler(event, context):
+              try:
+                  print(f"Event: {json.dumps(event)}")
+
+                  if event['RequestType'] == 'Delete':
+                      for s in ['POC-DynAccess/ClientCert', 'POC-DynAccess/ClientKey', 'POC-DynAccess/CAChain']:
+                          try:
+                              secrets.delete_secret(SecretId=s, ForceDeleteWithoutRecovery=True)
+                          except Exception:
+                              pass
+                      send_response(event, context, SUCCESS, {})
+                      return
+
+                  ca_arn = event['ResourceProperties']['CertificateAuthorityArn']
+                  cert_type = event['ResourceProperties']['CertificateType']
+
+                  # Wait for CA to be fully active
+                  print(f"Waiting for CA {ca_arn} to be active...")
+                  if not wait_for_ca_active(ca_arn):
+                      raise Exception("CA did not become active within timeout")
+
+                  # Generate key and CSR
+                  cn = 'server.dynaccess.internal' if cert_type == 'server' else 'client.dynaccess.internal'
+                  print(f"Generating key and CSR for {cn}")
+                  private_key_pem, csr_pem = generate_key_and_csr(cn)
+
+                  # Issue certificate
+                  if cert_type == 'server':
+                      template_arn = 'arn:aws:acm-pca:::template/EndEntityServerAuthCertificate/V1'
+                  else:
+                      template_arn = 'arn:aws:acm-pca:::template/EndEntityClientAuthCertificate/V1'
+
+                  print(f"Issuing certificate with template: {template_arn}")
+                  response = acm_pca.issue_certificate(
+                      CertificateAuthorityArn=ca_arn,
+                      Csr=csr_pem.encode(),
+                      SigningAlgorithm='SHA256WITHRSA',
+                      TemplateArn=template_arn,
+                      Validity={'Value': 365, 'Type': 'DAYS'}
+                  )
+                  cert_arn = response['CertificateArn']
+                  print(f"Certificate ARN: {cert_arn}")
+
+                  # Wait for certificate issuance
+                  time.sleep(10)
+                  cert_response = None
+                  for attempt in range(30):
+                      try:
+                          cert_response = acm_pca.get_certificate(
+                              CertificateAuthorityArn=ca_arn,
+                              CertificateArn=cert_arn
+                          )
+                          print("Certificate issued successfully")
+                          break
+                      except acm_pca.exceptions.RequestInProgressException:
+                          print(f"Certificate pending... attempt {attempt + 1}")
+                          time.sleep(5)
+                      except Exception as e:
+                          print(f"Error getting certificate: {e}")
+                          time.sleep(5)
+
+                  if not cert_response:
+                      raise Exception("Certificate issuance timed out after 150 seconds")
+
+                  certificate_pem = cert_response['Certificate']
+                  certificate_chain = cert_response.get('CertificateChain', '')
+
+                  # Import into ACM
+                  print("Importing certificate into ACM")
+                  import_response = acm.import_certificate(
+                      Certificate=certificate_pem.encode(),
+                      PrivateKey=private_key_pem.encode(),
+                      CertificateChain=certificate_chain.encode(),
+                      Tags=[{'Key': 'Name', 'Value': f'POC-DynAccess-{cert_type.capitalize()}Cert'}]
+                  )
+                  acm_cert_arn = import_response['CertificateArn']
+                  print(f"ACM Certificate ARN: {acm_cert_arn}")
+
+                  # Store client cert in Secrets Manager
+                  if cert_type == 'client':
+                      def upsert(name, val):
+                          try:
+                              secrets.create_secret(Name=name, SecretString=val)
+                          except secrets.exceptions.ResourceExistsException:
+                              secrets.put_secret_value(SecretId=name, SecretString=val)
+                      upsert('POC-DynAccess/ClientCert', certificate_pem)
+                      upsert('POC-DynAccess/ClientKey', private_key_pem)
+                      upsert('POC-DynAccess/CAChain', certificate_chain)
+                      print("Stored client certificates in Secrets Manager")
+
+                  send_response(event, context, SUCCESS, {
+                      'CertificateArn': acm_cert_arn
+                  })
+
+              except Exception as e:
+                  print(f"FATAL ERROR: {str(e)}")
+                  import traceback
+                  traceback.print_exc()
+                  send_response(event, context, FAILED, {
+                      'Error': str(e)
+                  })
+
+  ServerCertificate:
+    Type: Custom::Certificate
+    DependsOn:
+      - RootCAActivation
+      - CertGeneratorLambda
+      - CertGeneratorRole
+    Properties:
+      ServiceToken: !GetAtt CertGeneratorLambda.Arn
+      CertificateAuthorityArn: !Ref RootCA
+      CertificateType: server
+
+  ClientCertificate:
+    Type: Custom::Certificate
+    DependsOn:
+      - ServerCertificate
+      - CertGeneratorLambda
+      - CertGeneratorRole
+    Properties:
+      ServiceToken: !GetAtt CertGeneratorLambda.Arn
+      CertificateAuthorityArn: !Ref RootCA
+      CertificateType: client
+
+  # ===========================================================================
+  # PHASE 2: NETWORK INFRASTRUCTURE
+  # ===========================================================================
+
+  TransitGateway:
+    Type: AWS::EC2::TransitGateway
+    Properties:
+      Description: !Sub ${Environment} Dynamic Access TGW
+      DefaultRouteTableAssociation: disable
+      DefaultRouteTablePropagation: disable
+      DnsSupport: enable
+      AutoAcceptSharedAttachments: disable
+      TransitGatewayCidrBlocks:
+        - 10.250.0.0/16
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-TransitGateway
+
+  TGWRouteTableClientVPN:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Properties:
+      TransitGatewayId: !Ref TransitGateway
+      Tags:
+        - Key: Name
+          Value: TGW-RT-ClientVPN
+
+  TGWRouteTableInspection:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Properties:
+      TransitGatewayId: !Ref TransitGateway
+      Tags:
+        - Key: Name
+          Value: TGW-RT-Inspection
+
+  TGWRouteTableWorkload:
+    Type: AWS::EC2::TransitGatewayRouteTable
+    Properties:
+      TransitGatewayId: !Ref TransitGateway
+      Tags:
+        - Key: Name
+          Value: TGW-RT-Workload
+
+  # --- Inspection VPC ---
+  InspectionVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 100.64.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-Inspection-VPC
+
+  FirewallSubnetAZ1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref InspectionVPC
+      CidrBlock: 100.64.1.0/24
+      AvailabilityZone: !Ref AvailabilityZone1
+      Tags:
+        - Key: Name
+          Value: Firewall-Subnet-AZ1
+
+  FirewallSubnetAZ2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref InspectionVPC
+      CidrBlock: 100.64.2.0/24
+      AvailabilityZone: !Ref AvailabilityZone2
+      Tags:
+        - Key: Name
+          Value: Firewall-Subnet-AZ2
+
+  InspectionTGWSubnetAZ1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref InspectionVPC
+      CidrBlock: 100.64.3.0/24
+      AvailabilityZone: !Ref AvailabilityZone1
+      Tags:
+        - Key: Name
+          Value: Inspection-TGW-Subnet-AZ1
+
+  InspectionTGWSubnetAZ2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref InspectionVPC
+      CidrBlock: 100.64.4.0/24
+      AvailabilityZone: !Ref AvailabilityZone2
+      Tags:
+        - Key: Name
+          Value: Inspection-TGW-Subnet-AZ2
+
+  InspectionTGWSubnetRTAZ1:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref InspectionVPC
+      Tags:
+        - Key: Name
+          Value: Inspection-TGW-Subnet-RT-AZ1
+
+  InspectionTGWSubnetRTAZ2:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref InspectionVPC
+      Tags:
+        - Key: Name
+          Value: Inspection-TGW-Subnet-RT-AZ2
+
+  InspectionFirewallSubnetRT:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref InspectionVPC
+      Tags:
+        - Key: Name
+          Value: Inspection-Firewall-Subnet-RT
+
+  InspectionTGWSubnetAZ1RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref InspectionTGWSubnetAZ1
+      RouteTableId: !Ref InspectionTGWSubnetRTAZ1
+
+  InspectionTGWSubnetAZ2RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref InspectionTGWSubnetAZ2
+      RouteTableId: !Ref InspectionTGWSubnetRTAZ2
+
+  FirewallSubnetAZ1RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref FirewallSubnetAZ1
+      RouteTableId: !Ref InspectionFirewallSubnetRT
+
+  FirewallSubnetAZ2RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref FirewallSubnetAZ2
+      RouteTableId: !Ref InspectionFirewallSubnetRT
+
+  InspectionVPCTGWAttachment:
+    Type: AWS::EC2::TransitGatewayAttachment
+    Properties:
+      TransitGatewayId: !Ref TransitGateway
+      VpcId: !Ref InspectionVPC
+      SubnetIds:
+        - !Ref InspectionTGWSubnetAZ1
+        - !Ref InspectionTGWSubnetAZ2
+      Options:
+        ApplianceModeSupport: enable
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-Inspection-TGW-Attachment
+
+  # --- Workload VPC ---
+  WorkloadVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.100.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-Workload-VPC
+
+  WorkloadSubnetAZ1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref WorkloadVPC
+      CidrBlock: 10.100.1.0/24
+      AvailabilityZone: !Ref AvailabilityZone1
+      Tags:
+        - Key: Name
+          Value: Workload-Subnet-AZ1
+
+  WorkloadSubnetAZ2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref WorkloadVPC
+      CidrBlock: 10.100.2.0/24
+      AvailabilityZone: !Ref AvailabilityZone2
+      Tags:
+        - Key: Name
+          Value: Workload-Subnet-AZ2
+
+  WorkloadTGWSubnetAZ1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref WorkloadVPC
+      CidrBlock: 10.100.3.0/24
+      AvailabilityZone: !Ref AvailabilityZone1
+      Tags:
+        - Key: Name
+          Value: Workload-TGW-Subnet-AZ1
+
+  WorkloadTGWSubnetAZ2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref WorkloadVPC
+      CidrBlock: 10.100.4.0/24
+      AvailabilityZone: !Ref AvailabilityZone2
+      Tags:
+        - Key: Name
+          Value: Workload-TGW-Subnet-AZ2
+
+  WorkloadSubnetRT:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref WorkloadVPC
+      Tags:
+        - Key: Name
+          Value: Workload-Subnet-RT
+
+  WorkloadTGWSubnetRT:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref WorkloadVPC
+      Tags:
+        - Key: Name
+          Value: Workload-TGW-Subnet-RT
+
+  WorkloadSubnetAZ1RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref WorkloadSubnetAZ1
+      RouteTableId: !Ref WorkloadSubnetRT
+
+  WorkloadSubnetAZ2RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref WorkloadSubnetAZ2
+      RouteTableId: !Ref WorkloadSubnetRT
+
+  WorkloadTGWSubnetAZ1RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref WorkloadTGWSubnetAZ1
+      RouteTableId: !Ref WorkloadTGWSubnetRT
+
+  WorkloadTGWSubnetAZ2RTAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref WorkloadTGWSubnetAZ2
+      RouteTableId: !Ref WorkloadTGWSubnetRT
+
+  WorkloadVPCTGWAttachment:
+    Type: AWS::EC2::TransitGatewayAttachment
+    Properties:
+      TransitGatewayId: !Ref TransitGateway
+      VpcId: !Ref WorkloadVPC
+      SubnetIds:
+        - !Ref WorkloadTGWSubnetAZ1
+        - !Ref WorkloadTGWSubnetAZ2
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-Workload-TGW-Attachment
+
+  WorkloadReturnRoute:
+    Type: AWS::EC2::Route
+    DependsOn: WorkloadVPCTGWAttachment
+    Properties:
+      RouteTableId: !Ref WorkloadSubnetRT
+      DestinationCidrBlock: 10.200.0.0/16
+      TransitGatewayId: !Ref TransitGateway
+
+  # --- TGW Route Table Associations & Routes ---
+  TGWRTAssocInspection:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties:
+      TransitGatewayAttachmentId: !Ref InspectionVPCTGWAttachment
+      TransitGatewayRouteTableId: !Ref TGWRouteTableInspection
+
+  TGWRTAssocWorkload:
+    Type: AWS::EC2::TransitGatewayRouteTableAssociation
+    Properties:
+      TransitGatewayAttachmentId: !Ref WorkloadVPCTGWAttachment
+      TransitGatewayRouteTableId: !Ref TGWRouteTableWorkload
+
+  TGWRouteClientVPNDefault:
+    Type: AWS::EC2::TransitGatewayRoute
+    DependsOn: TGWRTAssocInspection
+    Properties:
+      TransitGatewayRouteTableId: !Ref TGWRouteTableClientVPN
+      DestinationCidrBlock: 0.0.0.0/0
+      TransitGatewayAttachmentId: !Ref InspectionVPCTGWAttachment
+
+  TGWRouteInspectionToWorkload:
+    Type: AWS::EC2::TransitGatewayRoute
+    DependsOn:
+      - TGWRTAssocInspection
+      - TGWRTAssocWorkload
+    Properties:
+      TransitGatewayRouteTableId: !Ref TGWRouteTableInspection
+      DestinationCidrBlock: 10.100.0.0/16
+      TransitGatewayAttachmentId: !Ref WorkloadVPCTGWAttachment
+
+  TGWRouteWorkloadToInspection:
+    Type: AWS::EC2::TransitGatewayRoute
+    DependsOn:
+      - TGWRTAssocWorkload
+      - TGWRTAssocInspection
+    Properties:
+      TransitGatewayRouteTableId: !Ref TGWRouteTableWorkload
+      DestinationCidrBlock: 10.200.0.0/16
+      TransitGatewayAttachmentId: !Ref InspectionVPCTGWAttachment
+
+  # ===========================================================================
+  # PHASE 3: NETWORK FIREWALL (Dynamic + Static Rule Groups)
+  # ===========================================================================
+
+  # Dynamic rule group - managed by Lambda (starts empty)
+  DynamicRuleGroup:
+    Type: AWS::NetworkFirewall::RuleGroup
+    Properties:
+      RuleGroupName: !Sub ${Environment}-Dynamic-UserAccess
+      Type: STATEFUL
+      Capacity: 5000
+      RuleGroup:
+        StatefulRuleOptions:
+          RuleOrder: STRICT_ORDER
+        RulesSource:
+          RulesString: |
+            # Dynamic per-user rules managed by Lambda
+            # This rule group starts empty and is populated at runtime
+            # Placeholder rule (will be replaced by Lambda on first connection)
+            pass tcp 10.200.0.0/16 any -> 10.200.0.0/16 any (msg:"PLACEHOLDER-DO-NOT-DELETE"; sid:1; rev:1;)
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-Dynamic-UserAccess
+
+  # Static rule group - default deny all
+  StaticDenyRuleGroup:
+    Type: AWS::NetworkFirewall::RuleGroup
+    Properties:
+      RuleGroupName: !Sub ${Environment}-Static-DenyAll
+      Type: STATEFUL
+      Capacity: 100
+      RuleGroup:
+        StatefulRuleOptions:
+          RuleOrder: STRICT_ORDER
+        RulesSource:
+          RulesString: |
+            # Default deny all traffic to workload subnets
+            drop tcp any any -> 10.100.0.0/16 any (msg:"DENY: Unauthorized TCP to workload"; sid:99001; rev:1;)
+            drop udp any any -> 10.100.0.0/16 any (msg:"DENY: Unauthorized UDP to workload"; sid:99002; rev:1;)
+            drop icmp any any -> 10.100.0.0/16 any (msg:"DENY: Unauthorized ICMP to workload"; sid:99003; rev:1;)
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-Static-DenyAll
+
+  NetworkFirewallPolicy:
+    Type: AWS::NetworkFirewall::FirewallPolicy
+    Properties:
+      FirewallPolicyName: !Sub ${Environment}-DynAccess-Policy
+      FirewallPolicy:
+        StatelessDefaultActions:
+          - aws:forward_to_sfe
+        StatelessFragmentDefaultActions:
+          - aws:forward_to_sfe
+        StatefulDefaultActions:
+          - aws:drop_established
+          - aws:alert_established
+        StatefulEngineOptions:
+          RuleOrder: STRICT_ORDER
+        StatefulRuleGroupReferences:
+          - ResourceArn: !Ref DynamicRuleGroup
+            Priority: 1
+          - ResourceArn: !Ref StaticDenyRuleGroup
+            Priority: 100
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-DynAccess-Policy
+
+  NFWAlertLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/networkfirewall/${Environment}-alerts
+      RetentionInDays: 30
+
+  NFWFlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/networkfirewall/${Environment}-flows
+      RetentionInDays: 30
+
+  NetworkFirewall:
+    Type: AWS::NetworkFirewall::Firewall
+    Properties:
+      FirewallName: !Sub ${Environment}-NetworkFirewall
+      FirewallPolicyArn: !Ref NetworkFirewallPolicy
+      VpcId: !Ref InspectionVPC
+      SubnetMappings:
+        - SubnetId: !Ref FirewallSubnetAZ1
+        - SubnetId: !Ref FirewallSubnetAZ2
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-NetworkFirewall
+
+  NFWLogging:
+    Type: AWS::NetworkFirewall::LoggingConfiguration
+    Properties:
+      FirewallArn: !Ref NetworkFirewall
+      FirewallName: !Sub ${Environment}-NetworkFirewall
+      LoggingConfiguration:
+        LogDestinationConfigs:
+          - LogType: ALERT
+            LogDestinationType: CloudWatchLogs
+            LogDestination:
+              logGroup: !Sub /aws/networkfirewall/${Environment}-alerts
+          - LogType: FLOW
+            LogDestinationType: CloudWatchLogs
+            LogDestination:
+              logGroup: !Sub /aws/networkfirewall/${Environment}-flows
+
+  # --- Firewall Route Updater (per-AZ routing) ---
+  FirewallRouteUpdaterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Environment}-FWRouteUpdater-Role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: FWRouteUpdaterPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - network-firewall:DescribeFirewall
+                  - ec2:CreateRoute
+                  - ec2:ReplaceRoute
+                  - ec2:DeleteRoute
+                Resource: '*'
+
+  FirewallRouteUpdaterLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${Environment}-FWRouteUpdater
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 120
+      Role: !GetAtt FirewallRouteUpdaterRole.Arn
+      Code:
+        ZipFile: |
+          import json, boto3, urllib.request
+          nfw = boto3.client('network-firewall')
+          ec2 = boto3.client('ec2')
+          SUCCESS = "SUCCESS"
+          FAILED = "FAILED"
+          def send_response(event, context, status, data):
+              response_body = json.dumps({"Status": status, "Reason": f"See logs: {context.log_stream_name}", "PhysicalResourceId": context.log_stream_name, "StackId": event["StackId"], "RequestId": event["RequestId"], "LogicalResourceId": event["LogicalResourceId"], "NoEcho": False, "Data": data or {}})
+              req = urllib.request.Request(event["ResponseURL"], data=response_body.encode("utf-8"), headers={"Content-Type": "application/json"}, method="PUT")
+              urllib.request.urlopen(req)
+
+          def lambda_handler(event, context):
+              try:
+                  if event['RequestType'] == 'Delete':
+                      send_response(event, context, SUCCESS, {})
+                      return
+                  props = event['ResourceProperties']
+                  fw_name = props['FirewallName']
+                  rt_az1 = props['TGWRTAZ1']
+                  rt_az2 = props['TGWRTAZ2']
+                  fw_rt = props['FirewallRT']
+                  tgw_id = props['TransitGatewayId']
+                  az1 = props['AZ1']
+                  az2 = props['AZ2']
+
+                  response = nfw.describe_firewall(FirewallName=fw_name)
+                  sync_states = response['FirewallStatus']['SyncStates']
+                  az_ep = {}
+                  for az, state in sync_states.items():
+                      ep = state.get('Attachment', {}).get('EndpointId')
+                      if ep: az_ep[az] = ep
+                  print(f"Endpoints: {az_ep}")
+
+                  for az, rt in [(az1, rt_az1), (az2, rt_az2)]:
+                      vpce = az_ep.get(az, list(az_ep.values())[0])
+                      try:
+                          ec2.create_route(RouteTableId=rt, DestinationCidrBlock='0.0.0.0/0', VpcEndpointId=vpce)
+                      except ec2.exceptions.ClientError as e:
+                          if 'RouteAlreadyExists' in str(e):
+                              ec2.replace_route(RouteTableId=rt, DestinationCidrBlock='0.0.0.0/0', VpcEndpointId=vpce)
+                          else: raise
+
+                  for cidr in ['10.200.0.0/16', '10.100.0.0/16']:
+                      try:
+                          ec2.create_route(RouteTableId=fw_rt, DestinationCidrBlock=cidr, TransitGatewayId=tgw_id)
+                      except ec2.exceptions.ClientError as e:
+                          if 'RouteAlreadyExists' in str(e):
+                              ec2.replace_route(RouteTableId=fw_rt, DestinationCidrBlock=cidr, TransitGatewayId=tgw_id)
+                          else: raise
+
+                  send_response(event, context, SUCCESS, {'Endpoints': json.dumps(az_ep)})
+              except Exception as e:
+                  print(f"Error: {e}")
+                  send_response(event, context, FAILED, {'Error': str(e)})
+
+  FirewallRouteUpdate:
+    Type: Custom::FirewallRouteUpdate
+    DependsOn:
+      - NetworkFirewall
+      - InspectionVPCTGWAttachment
+      - FirewallRouteUpdaterLambda
+      - FirewallRouteUpdaterRole
+    Properties:
+      ServiceToken: !GetAtt FirewallRouteUpdaterLambda.Arn
+      FirewallName: !Sub ${Environment}-NetworkFirewall
+      TGWRTAZ1: !Ref InspectionTGWSubnetRTAZ1
+      TGWRTAZ2: !Ref InspectionTGWSubnetRTAZ2
+      FirewallRT: !Ref InspectionFirewallSubnetRT
+      TransitGatewayId: !Ref TransitGateway
+      AZ1: !Ref AvailabilityZone1
+      AZ2: !Ref AvailabilityZone2
+
+  # ===========================================================================
+  # PHASE 4: DYNAMODB TABLES + SQS
+  # ===========================================================================
+
+  # Group permissions configuration table
+  GroupPermissionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${Environment}-GroupPermissions
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: group_name
+          AttributeType: S
+      KeySchema:
+        - AttributeName: group_name
+          KeyType: HASH
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-GroupPermissions
+
+  # Active sessions tracking table
+  ActiveSessionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${Environment}-ActiveSessions
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: connection_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: connection_id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-ActiveSessions
+
+  # SID counter table for unique rule IDs
+  SIDCounterTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${Environment}-SIDCounter
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: counter_name
+          AttributeType: S
+      KeySchema:
+        - AttributeName: counter_name
+          KeyType: HASH
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-SIDCounter
+
+  # SQS Queue for serialized rule updates
+  RuleUpdateQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${Environment}-RuleUpdate-Queue
+      VisibilityTimeout: 180
+      MessageRetentionPeriod: 14400
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt RuleUpdateDLQ.Arn
+        maxReceiveCount: 3
+
+  RuleUpdateDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${Environment}-RuleUpdate-DLQ
+      MessageRetentionPeriod: 1209600
+
+  # Seed the GroupPermissions table with sample data
+  SeedDataRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Environment}-SeedData-Role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SeedDataPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                Resource:
+                  - !GetAtt GroupPermissionsTable.Arn
+                  - !GetAtt SIDCounterTable.Arn
+
+  SeedDataLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${Environment}-SeedData
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 30
+      Role: !GetAtt SeedDataRole.Arn
+      Environment:
+        Variables:
+          PERMISSIONS_TABLE: !Ref GroupPermissionsTable
+          SID_TABLE: !Ref SIDCounterTable
+      Code:
+        ZipFile: |
+          import json, boto3, os, urllib.request
+          ddb = boto3.resource('dynamodb')
+          SUCCESS = "SUCCESS"
+          FAILED = "FAILED"
+          def send_response(event, context, status, data):
+              response_body = json.dumps({"Status": status, "Reason": f"See logs: {context.log_stream_name}", "PhysicalResourceId": context.log_stream_name, "StackId": event["StackId"], "RequestId": event["RequestId"], "LogicalResourceId": event["LogicalResourceId"], "NoEcho": False, "Data": data or {}})
+              req = urllib.request.Request(event["ResponseURL"], data=response_body.encode("utf-8"), headers={"Content-Type": "application/json"}, method="PUT")
+              urllib.request.urlopen(req)
+
+          def lambda_handler(event, context):
+              try:
+                  if event['RequestType'] == 'Delete':
+                      send_response(event, context, SUCCESS, {})
+                      return
+
+                  perm_table = ddb.Table(os.environ['PERMISSIONS_TABLE'])
+                  sid_table = ddb.Table(os.environ['SID_TABLE'])
+
+                  # Seed group permissions (using subnet CIDR - update with actual IPs after deployment)
+                  groups = {
+                      "Developers": [
+                          {"destination": "10.100.1.0/24", "ports": [22, 80, 443], "protocol": "tcp", "description": "Workload Subnet - SSH/HTTP/HTTPS"}
+                      ],
+                      "DBAdmins": [
+                          {"destination": "10.100.1.0/24", "ports": [5432, 3306], "protocol": "tcp", "description": "Workload Subnet - PostgreSQL/MySQL"}
+                      ],
+                      "NetworkAdmins": [
+                          {"destination": "10.100.1.0/24", "ports": [22, 161], "protocol": "tcp", "description": "Workload Subnet - SSH/SNMP"}
+                      ],
+                      "Auditors": [
+                          {"destination": "10.100.1.0/24", "ports": [443], "protocol": "tcp", "description": "Workload Subnet - HTTPS only"}
+                      ]
+                  }
+
+                  for group_name, permissions in groups.items():
+                      perm_table.put_item(Item={
+                          'group_name': group_name,
+                          'permissions': json.dumps(permissions)
+                      })
+
+                  # Initialize SID counter
+                  sid_table.put_item(Item={
+                      'counter_name': 'sid_counter',
+                      'current_value': 10000
+                  })
+
+                  send_response(event, context, SUCCESS, {'Status': 'Seeded'})
+              except Exception as e:
+                  print(f"Error: {e}")
+                  send_response(event, context, FAILED, {'Error': str(e)})
+
+  SeedData:
+    Type: Custom::SeedData
+    DependsOn:
+      - GroupPermissionsTable
+      - SIDCounterTable
+      - SeedDataLambda
+      - SeedDataRole
+    Properties:
+      ServiceToken: !GetAtt SeedDataLambda.Arn
+
+  # ===========================================================================
+  # PHASE 5: LAMBDA FUNCTIONS (Connect Handler, Rule Writer, Cleanup)
+  # ===========================================================================
+
+  # --- Connect Handler Lambda ---
+  ConnectHandlerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Environment}-ConnectHandler-Role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ConnectHandlerPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource:
+                  - !GetAtt GroupPermissionsTable.Arn
+                  - !GetAtt ActiveSessionsTable.Arn
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource: !GetAtt RuleUpdateQueue.Arn
+
+  ConnectHandlerLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub AWSClientVPN-${Environment}-ConnectHandler
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 30
+      Role: !GetAtt ConnectHandlerRole.Arn
+      Environment:
+        Variables:
+          PERMISSIONS_TABLE: !Ref GroupPermissionsTable
+          SESSIONS_TABLE: !Ref ActiveSessionsTable
+          QUEUE_URL: !Ref RuleUpdateQueue
+      Code:
+        ZipFile: |
+          import json, boto3, os
+          from datetime import datetime
+
+          ddb = boto3.resource('dynamodb')
+          sqs = boto3.client('sqs')
+          perm_table = ddb.Table(os.environ['PERMISSIONS_TABLE'])
+          sessions_table = ddb.Table(os.environ['SESSIONS_TABLE'])
+          queue_url = os.environ['QUEUE_URL']
+
+          def lambda_handler(event, context):
+              print(f"Connect event: {json.dumps(event)}")
+
+              connection_id = event.get('connection-id', 'unknown')
+              username = event.get('common-name', event.get('username', 'unknown'))
+              groups = event.get('groups', [])
+              public_ip = event.get('public-ip', 'unknown')
+              # The assigned VPN tunnel IP for this client
+              client_ip = event.get('client-ip', 'unknown')
+
+              # If groups not provided via SAML, use common-name to simulate
+              # For POC: derive group from common-name or default to Developers
+              if not groups or groups == []:
+                  # POC fallback: assign based on username pattern
+                  if 'dba' in username.lower():
+                      groups = ['DBAdmins']
+                  elif 'admin' in username.lower():
+                      groups = ['NetworkAdmins']
+                  elif 'audit' in username.lower():
+                      groups = ['Auditors']
+                  else:
+                      groups = ['Developers']
+
+              print(f"User: {username}, Groups: {groups}, Client IP: {client_ip}")
+
+              # Resolve effective permissions from all groups
+              effective_permissions = []
+              for group in groups:
+                  try:
+                      resp = perm_table.get_item(Key={'group_name': group})
+                      if 'Item' in resp:
+                          perms = json.loads(resp['Item']['permissions'])
+                          effective_permissions.extend(perms)
+                  except Exception as e:
+                      print(f"Error reading group {group}: {e}")
+
+              # Deduplicate permissions
+              seen = set()
+              unique_perms = []
+              for p in effective_permissions:
+                  key = f"{p['destination']}:{','.join(map(str, p['ports']))}"
+                  if key not in seen:
+                      seen.add(key)
+                      unique_perms.append(p)
+
+              print(f"Effective permissions: {json.dumps(unique_perms)}")
+
+              if unique_perms and client_ip != 'unknown':
+                  # Send rule creation request to SQS
+                  msg = {
+                      'action': 'ADD',
+                      'connection_id': connection_id,
+                      'username': username,
+                      'assigned_ip': client_ip,
+                      'groups': groups,
+                      'permissions': unique_perms
+                  }
+                  sqs.send_message(QueueUrl=queue_url, MessageBody=json.dumps(msg))
+                  print(f"Queued rule creation for {username} ({client_ip})")
+
+              # Store session
+              try:
+                  sessions_table.put_item(Item={
+                      'connection_id': connection_id,
+                      'username': username,
+                      'assigned_ip': client_ip,
+                      'groups': json.dumps(groups),
+                      'permissions': json.dumps(unique_perms),
+                      'public_ip': public_ip,
+                      'connected_at': datetime.utcnow().isoformat(),
+                      'ttl': int(datetime.utcnow().timestamp()) + (12 * 3600)
+                  })
+              except Exception as e:
+                  print(f"Error storing session: {e}")
+
+              return {
+                  "allow": True,
+                  "error-msg-on-denied-connection": "",
+                  "posture-compliance-statuses": [],
+                  "schema-version": "v3"
+              }
+
+  ConnectHandlerPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt ConnectHandlerLambda.Arn
+      Action: lambda:InvokeFunction
+      Principal: clientvpn.amazonaws.com
+      SourceArn: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:client-vpn-endpoint/*
+
+  # --- Rule Writer Lambda (SQS consumer, concurrency=1) ---
+  RuleWriterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Environment}-RuleWriter-Role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: RuleWriterPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - network-firewall:DescribeRuleGroup
+                  - network-firewall:UpdateRuleGroup
+                Resource: !GetAtt DynamicRuleGroup.RuleGroupArn
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                Resource:
+                  - !GetAtt ActiveSessionsTable.Arn
+                  - !GetAtt SIDCounterTable.Arn
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt RuleUpdateQueue.Arn
+
+  RuleWriterLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${Environment}-RuleWriter
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 120
+      MemorySize: 256
+      ReservedConcurrentExecutions: 1
+      Role: !GetAtt RuleWriterRole.Arn
+      Environment:
+        Variables:
+          RULE_GROUP_ARN: !GetAtt DynamicRuleGroup.RuleGroupArn
+          RULE_GROUP_NAME: !Sub ${Environment}-Dynamic-UserAccess
+          SESSIONS_TABLE: !Ref ActiveSessionsTable
+          SID_TABLE: !Ref SIDCounterTable
+      Code:
+        ZipFile: |
+          import json, boto3, os
+          nfw = boto3.client('network-firewall')
+          ddb = boto3.resource('dynamodb')
+          sessions_table = ddb.Table(os.environ['SESSIONS_TABLE'])
+          sid_table = ddb.Table(os.environ['SID_TABLE'])
+          RULE_GROUP_ARN = os.environ['RULE_GROUP_ARN']
+          RULE_GROUP_NAME = os.environ['RULE_GROUP_NAME']
+
+          def get_next_sids(count):
+              resp = sid_table.update_item(
+                  Key={'counter_name': 'sid_counter'},
+                  UpdateExpression='ADD current_value :inc',
+                  ExpressionAttributeValues={':inc': count},
+                  ReturnValues='UPDATED_NEW'
+              )
+              end_val = int(resp['Attributes']['current_value'])
+              return list(range(end_val - count + 1, end_val + 1))
+
+          def lambda_handler(event, context):
+              print(f"Processing {len(event.get('Records', []))} messages")
+
+              # Get current rules
+              resp = nfw.describe_rule_group(RuleGroupArn=RULE_GROUP_ARN, Type='STATEFUL')
+              current_rules = resp['RuleGroup']['RulesSource']['RulesString']
+              update_token = resp['UpdateToken']
+
+              rules_lines = [l for l in current_rules.strip().split('\n') if l.strip()]
+              changes_made = False
+
+              for record in event.get('Records', []):
+                  msg = json.loads(record['body'])
+                  action = msg['action']
+                  connection_id = msg['connection_id']
+                  username = msg['username']
+
+                  if action == 'ADD':
+                      assigned_ip = msg['assigned_ip']
+                      permissions = msg['permissions']
+
+                      # Generate rules for this user
+                      total_rules_needed = sum(len(p['ports']) for p in permissions)
+                      sids = get_next_sids(total_rules_needed)
+                      sid_idx = 0
+                      user_sids = []
+
+                      for perm in permissions:
+                          dest = perm['destination']
+                          proto = perm.get('protocol', 'tcp')
+                          for port in perm['ports']:
+                              sid = sids[sid_idx]
+                              rule = f'pass {proto} {assigned_ip}/32 any -> {dest} {port} (msg:"{username}->{dest}:{port}"; sid:{sid}; rev:1;)'
+                              rules_lines.append(rule)
+                              user_sids.append(sid)
+                              sid_idx += 1
+
+                      # Update session with SIDs
+                      try:
+                          sessions_table.update_item(
+                              Key={'connection_id': connection_id},
+                              UpdateExpression='SET rule_sids = :sids',
+                              ExpressionAttributeValues={':sids': json.dumps(user_sids)}
+                          )
+                      except Exception as e:
+                          print(f"Error updating session SIDs: {e}")
+
+                      print(f"ADD: {username} ({assigned_ip}) - {len(user_sids)} rules, SIDs: {user_sids}")
+                      changes_made = True
+
+                  elif action == 'REMOVE':
+                      # Get SIDs for this session
+                      try:
+                          sess_resp = sessions_table.get_item(Key={'connection_id': connection_id})
+                          if 'Item' in sess_resp and 'rule_sids' in sess_resp['Item']:
+                              sids_to_remove = set(json.loads(sess_resp['Item']['rule_sids']))
+                              # Remove rules with these SIDs
+                              rules_lines = [l for l in rules_lines if not any(f'sid:{sid};' in l for sid in sids_to_remove)]
+                              print(f"REMOVE: {username} - removed {len(sids_to_remove)} rules")
+                              changes_made = True
+                              # Delete session
+                              sessions_table.delete_item(Key={'connection_id': connection_id})
+                      except Exception as e:
+                          print(f"Error removing rules: {e}")
+
+              if changes_made:
+                  new_rules = '\n'.join(rules_lines)
+                  if not new_rules.strip():
+                      new_rules = 'pass tcp 10.200.0.0/16 any -> 10.200.0.0/16 any (msg:"PLACEHOLDER"; sid:1; rev:1;)'
+
+                  nfw.update_rule_group(
+                      RuleGroupArn=RULE_GROUP_ARN,
+                      UpdateToken=update_token,
+                      RuleGroup={'RulesSource': {'RulesString': new_rules}, 'StatefulRuleOptions': {'RuleOrder': 'STRICT_ORDER'}},
+                      Type='STATEFUL'
+                  )
+                  print(f"Updated rule group. Total rules: {len(rules_lines)}")
+
+  RuleWriterEventSource:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt RuleUpdateQueue.Arn
+      FunctionName: !GetAtt RuleWriterLambda.Arn
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 5
+      Enabled: true
+
+  # --- Cleanup Lambda (EventBridge triggered every 5 min) ---
+  CleanupRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Environment}-Cleanup-Role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: CleanupPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeClientVpnConnections
+                  - ec2:DescribeClientVpnEndpoints
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - dynamodb:Scan
+                  - dynamodb:GetItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt ActiveSessionsTable.Arn
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource: !GetAtt RuleUpdateQueue.Arn
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${Environment}-cvpn-endpoint-id
+
+  CleanupLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${Environment}-Cleanup
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 120
+      Role: !GetAtt CleanupRole.Arn
+      Environment:
+        Variables:
+          SESSIONS_TABLE: !Ref ActiveSessionsTable
+          QUEUE_URL: !Ref RuleUpdateQueue
+          CVPN_ENDPOINT_ID_PARAM: !Sub ${Environment}-cvpn-endpoint-id
+      Code:
+        ZipFile: |
+          import json, boto3, os, time
+          ec2 = boto3.client('ec2')
+          ddb = boto3.resource('dynamodb')
+          sqs = boto3.client('sqs')
+          ssm = boto3.client('ssm')
+          sessions_table = ddb.Table(os.environ['SESSIONS_TABLE'])
+          queue_url = os.environ['QUEUE_URL']
+
+          def lambda_handler(event, context):
+              print("Running cleanup and rule provisioning...")
+
+              # Get Client VPN endpoint ID from SSM parameter
+              try:
+                  param_resp = ssm.get_parameter(Name=os.environ['CVPN_ENDPOINT_ID_PARAM'])
+                  endpoint_id = param_resp['Parameter']['Value']
+              except Exception as e:
+                  print(f"Could not get endpoint ID from SSM: {e}")
+                  endpoints = ec2.describe_client_vpn_endpoints()
+                  if not endpoints.get('ClientVpnEndpoints'):
+                      print("No Client VPN endpoints found")
+                      return
+                  endpoint_id = endpoints['ClientVpnEndpoints'][0]['ClientVpnEndpointId']
+
+              # Get active connections with their details
+              active_connections = {}
+              try:
+                  paginator = ec2.get_paginator('describe_client_vpn_connections')
+                  for page in paginator.paginate(ClientVpnEndpointId=endpoint_id, Filters=[{'Name': 'status', 'Values': ['active']}]):
+                      for conn in page.get('Connections', []):
+                          active_connections[conn['ConnectionId']] = {
+                              'client_ip': conn.get('ClientIp', 'unknown'),
+                              'common_name': conn.get('CommonName', 'unknown'),
+                              'username': conn.get('Username', conn.get('CommonName', 'unknown'))
+                          }
+              except Exception as e:
+                  print(f"Error describing connections: {e}")
+                  return
+
+              print(f"Active connections: {len(active_connections)}")
+
+              # Scan DynamoDB for tracked sessions
+              tracked_sessions = sessions_table.scan().get('Items', [])
+              print(f"Tracked sessions: {len(tracked_sessions)}")
+
+              # --- RULE PROVISIONING: Find sessions without rules and assign IPs ---
+              provisioned = 0
+              for session in tracked_sessions:
+                  conn_id = session['connection_id']
+                  assigned_ip = session.get('assigned_ip', 'unknown')
+                  rule_sids = session.get('rule_sids', '')
+                  permissions = session.get('permissions', '[]')
+
+                  # If session has no assigned IP or no rules yet, try to provision
+                  if (assigned_ip == 'unknown' or not rule_sids) and conn_id in active_connections:
+                      client_ip = active_connections[conn_id].get('client_ip', 'unknown')
+                      if client_ip and client_ip != 'unknown':
+                          print(f"Provisioning rules for {session.get('username', 'unknown')} with IP {client_ip}")
+
+                          # Update DynamoDB with the assigned IP
+                          sessions_table.update_item(
+                              Key={'connection_id': conn_id},
+                              UpdateExpression='SET assigned_ip = :ip',
+                              ExpressionAttributeValues={':ip': client_ip}
+                          )
+
+                          # Parse permissions and send to SQS for rule creation
+                          perms = json.loads(permissions) if isinstance(permissions, str) else permissions
+                          if perms:
+                              msg = {
+                                  'action': 'ADD',
+                                  'connection_id': conn_id,
+                                  'username': session.get('username', 'unknown'),
+                                  'assigned_ip': client_ip,
+                                  'groups': json.loads(session.get('groups', '[]')) if isinstance(session.get('groups', '[]'), str) else session.get('groups', []),
+                                  'permissions': perms
+                              }
+                              sqs.send_message(QueueUrl=queue_url, MessageBody=json.dumps(msg))
+                              provisioned += 1
+                              print(f"Queued rule creation for {client_ip}")
+
+              # --- CLEANUP: Remove rules for disconnected sessions ---
+              removed = 0
+              now = time.time()
+              GRACE_PERIOD = 180  # 3 minutes grace period for new connections
+
+              for session in tracked_sessions:
+                  conn_id = session['connection_id']
+                  if conn_id not in active_connections:
+                      username = session.get('username', 'unknown')
+                      rule_sids = session.get('rule_sids', '')
+                      connected_at = session.get('connected_at', '')
+
+                      # Check if session is older than grace period
+                      session_age = now
+                      if connected_at:
+                          try:
+                              from datetime import datetime
+                              created_time = datetime.fromisoformat(connected_at).timestamp()
+                              session_age = now - created_time
+                          except Exception:
+                              session_age = GRACE_PERIOD + 1  # assume old if can't parse
+
+                      if session_age < GRACE_PERIOD:
+                          print(f"Skipping recent session (age {int(session_age)}s < {GRACE_PERIOD}s): {username} ({conn_id})")
+                          continue
+
+                      if rule_sids:
+                          print(f"Cleaning up disconnected session: {username} ({conn_id})")
+                          msg = {
+                              'action': 'REMOVE',
+                              'connection_id': conn_id,
+                              'username': username
+                          }
+                          sqs.send_message(QueueUrl=queue_url, MessageBody=json.dumps(msg))
+                          removed += 1
+                      else:
+                          print(f"Removing orphan session (no rules, age {int(session_age)}s): {username} ({conn_id})")
+                          sessions_table.delete_item(Key={'connection_id': conn_id})
+
+              print(f"Done. Provisioned: {provisioned}, Removed: {removed}")
+
+  # SSM Parameter to store Client VPN endpoint ID (set by TGW Route Config)
+  CVPNEndpointIdParam:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub ${Environment}-cvpn-endpoint-id
+      Type: String
+      Value: placeholder
+      Description: Client VPN Endpoint ID (updated after creation)
+
+  # EventBridge rule to trigger cleanup every 5 minutes
+  CleanupSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${Environment}-Cleanup-Schedule
+      ScheduleExpression: rate(1 minute)
+      State: ENABLED
+      Targets:
+        - Id: CleanupLambdaTarget
+          Arn: !GetAtt CleanupLambda.Arn
+
+  CleanupSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt CleanupLambda.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt CleanupSchedule.Arn
+
+  # ===========================================================================
+  # PHASE 6: CLIENT VPN ENDPOINT
+  # ===========================================================================
+
+  ClientVPNLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/clientvpn/${Environment}-endpoint
+      RetentionInDays: 30
+
+  ClientVPNEndpoint:
+    Type: AWS::EC2::ClientVpnEndpoint
+    DependsOn:
+      - TransitGateway
+      - ServerCertificate
+      - ClientCertificate
+      - ConnectHandlerLambda
+      - ClientVPNLogGroup
+      - FirewallRouteUpdate
+    Properties:
+      Description: !Sub ${Environment} Dynamic Access Client VPN
+      ClientCidrBlock: 10.200.0.0/16
+      ServerCertificateArn: !GetAtt ServerCertificate.CertificateArn
+      AuthenticationOptions: !If
+        - HasSAML
+        - - Type: certificate-authentication
+            MutualAuthentication:
+              ClientRootCertificateChainArn: !GetAtt ClientCertificate.CertificateArn
+          - Type: federated-authentication
+            FederatedAuthentication:
+              SAMLProviderArn: !Ref SAMLProviderArn
+        - - Type: certificate-authentication
+            MutualAuthentication:
+              ClientRootCertificateChainArn: !GetAtt ClientCertificate.CertificateArn
+      ConnectionLogOptions:
+        Enabled: true
+        CloudwatchLogGroup: !Sub /aws/clientvpn/${Environment}-endpoint
+      TransportProtocol: udp
+      SplitTunnel: true
+      SessionTimeoutHours: 12
+      ClientConnectOptions:
+        Enabled: true
+        LambdaFunctionArn: !GetAtt ConnectHandlerLambda.Arn
+      TransitGatewayConfiguration:
+        TransitGatewayId: !Ref TransitGateway
+        AvailabilityZones:
+          - !Ref AvailabilityZone1
+          - !Ref AvailabilityZone2
+      TagSpecifications:
+        - ResourceType: client-vpn-endpoint
+          Tags:
+            - Key: Name
+              Value: !Sub ${Environment}-DynAccess-ClientVPN
+
+  ClientVPNAuthRule:
+    Type: AWS::EC2::ClientVpnAuthorizationRule
+    Properties:
+      ClientVpnEndpointId: !Ref ClientVPNEndpoint
+      TargetNetworkCidr: 10.100.0.0/16
+      AuthorizeAllGroups: true
+      Description: Allow all authenticated users to workload VPC
+
+  ClientVPNRouteToWorkload:
+    Type: AWS::EC2::ClientVpnRoute
+    DependsOn: ClientVPNEndpoint
+    Properties:
+      ClientVpnEndpointId: !Ref ClientVPNEndpoint
+      DestinationCidrBlock: 10.100.0.0/16
+      Description: Route to Workload VPC via TGW
+
+  # --- TGW Route Config for Client VPN attachment ---
+  TGWRouteConfigRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Environment}-TGWRouteConfig-Role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: TGWRouteConfigPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeTransitGatewayAttachments
+                  - ec2:AssociateTransitGatewayRouteTable
+                  - ec2:EnableTransitGatewayRouteTablePropagation
+                  - ec2:CreateTransitGatewayRoute
+                  - ssm:PutParameter
+                Resource: '*'
+
+  TGWRouteConfigLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${Environment}-TGWRouteConfig
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Timeout: 300
+      Role: !GetAtt TGWRouteConfigRole.Arn
+      Code:
+        ZipFile: |
+          import json, boto3, time, urllib.request
+          ec2 = boto3.client('ec2')
+          ssm = boto3.client('ssm')
+          SUCCESS = "SUCCESS"
+          FAILED = "FAILED"
+          def send_response(event, context, status, data):
+              response_body = json.dumps({"Status": status, "Reason": f"See logs: {context.log_stream_name}", "PhysicalResourceId": context.log_stream_name, "StackId": event["StackId"], "RequestId": event["RequestId"], "LogicalResourceId": event["LogicalResourceId"], "NoEcho": False, "Data": data or {}})
+              req = urllib.request.Request(event["ResponseURL"], data=response_body.encode("utf-8"), headers={"Content-Type": "application/json"}, method="PUT")
+              urllib.request.urlopen(req)
+
+          def lambda_handler(event, context):
+              try:
+                  if event['RequestType'] == 'Delete':
+                      send_response(event, context, SUCCESS, {})
+                      return
+                  props = event['ResourceProperties']
+                  tgw_id = props['TransitGatewayId']
+                  endpoint_id = props['ClientVpnEndpointId']
+                  rt_clientvpn = props['TGWRouteTableClientVPN']
+                  rt_inspection = props['TGWRouteTableInspection']
+                  ssm_param = props['SSMParamName']
+
+                  # Store endpoint ID in SSM for cleanup Lambda
+                  ssm.put_parameter(Name=ssm_param, Value=endpoint_id, Type='String', Overwrite=True)
+
+                  # Find Client VPN TGW attachment
+                  print(f"Looking for TGW attachment for {endpoint_id}")
+                  attachment_id = None
+                  for attempt in range(30):
+                      resp = ec2.describe_transit_gateway_attachments(
+                          Filters=[{'Name': 'transit-gateway-id', 'Values': [tgw_id]}, {'Name': 'resource-id', 'Values': [endpoint_id]}]
+                      )
+                      for att in resp.get('TransitGatewayAttachments', []):
+                          if att.get('State') in ('available', 'pending', 'pendingAcceptance', 'initiatingRequest'):
+                              attachment_id = att['TransitGatewayAttachmentId']
+                              break
+                      if attachment_id: break
+                      time.sleep(10)
+
+                  if not attachment_id:
+                      # Broader search
+                      resp = ec2.describe_transit_gateway_attachments(Filters=[{'Name': 'transit-gateway-id', 'Values': [tgw_id]}])
+                      for att in resp.get('TransitGatewayAttachments', []):
+                          if 'client-vpn' in att.get('ResourceType', '') or att.get('ResourceId') == endpoint_id:
+                              attachment_id = att['TransitGatewayAttachmentId']
+                              break
+
+                  if attachment_id:
+                      print(f"Found attachment: {attachment_id}")
+                      # Associate with ClientVPN route table
+                      try:
+                          ec2.associate_transit_gateway_route_table(TransitGatewayRouteTableId=rt_clientvpn, TransitGatewayAttachmentId=attachment_id)
+                      except Exception as e: print(f"Association: {e}")
+
+                      # Enable propagation into Inspection RT
+                      try:
+                          ec2.enable_transit_gateway_route_table_propagation(TransitGatewayRouteTableId=rt_inspection, TransitGatewayAttachmentId=attachment_id)
+                      except Exception as e: print(f"Propagation: {e}")
+
+                      # Static route as backup
+                      try:
+                          ec2.create_transit_gateway_route(TransitGatewayRouteTableId=rt_inspection, DestinationCidrBlock='10.200.0.0/16', TransitGatewayAttachmentId=attachment_id)
+                      except Exception as e: print(f"Static route: {e}")
+
+                      send_response(event, context, SUCCESS, {'AttachmentId': attachment_id})
+                  else:
+                      raise Exception("Could not find Client VPN TGW attachment")
+              except Exception as e:
+                  print(f"Error: {e}")
+                  send_response(event, context, FAILED, {'Error': str(e)})
+
+  ClientVPNTGWRouteConfig:
+    Type: Custom::TGWRouteConfig
+    DependsOn:
+      - ClientVPNEndpoint
+      - TGWRouteTableClientVPN
+      - TGWRouteTableInspection
+      - TGWRouteConfigLambda
+      - TGWRouteConfigRole
+    Properties:
+      ServiceToken: !GetAtt TGWRouteConfigLambda.Arn
+      TransitGatewayId: !Ref TransitGateway
+      ClientVpnEndpointId: !Ref ClientVPNEndpoint
+      TGWRouteTableClientVPN: !Ref TGWRouteTableClientVPN
+      TGWRouteTableInspection: !Ref TGWRouteTableInspection
+      SSMParamName: !Sub ${Environment}-cvpn-endpoint-id
+
+  # ===========================================================================
+  # PHASE 7: WORKLOAD (EC2 + VPC Endpoints for SSM)
+  # ===========================================================================
+
+  WorkloadSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub ${Environment}-Workload-SG
+      GroupDescription: Broad SG - NFW handles per-user filtering
+      VpcId: !Ref WorkloadVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 10.200.0.0/16
+          Description: SSH from VPN clients
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 10.200.0.0/16
+          Description: HTTP from VPN clients
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 10.200.0.0/16
+          Description: HTTPS from VPN clients
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: 10.200.0.0/16
+          Description: PostgreSQL from VPN clients
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          CidrIp: 10.200.0.0/16
+          Description: MySQL from VPN clients
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-Workload-SG
+
+  VPCEndpointSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub ${Environment}-VPCEndpoint-SG
+      GroupDescription: HTTPS for SSM VPC endpoints
+      VpcId: !Ref WorkloadVPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 10.100.0.0/16
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-VPCEndpoint-SG
+
+  SSMEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref WorkloadVPC
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ssm
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - !Ref WorkloadSubnetAZ1
+      SecurityGroupIds:
+        - !Ref VPCEndpointSG
+
+  SSMMessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref WorkloadVPC
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ssmmessages
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - !Ref WorkloadSubnetAZ1
+      SecurityGroupIds:
+        - !Ref VPCEndpointSG
+
+  EC2MessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref WorkloadVPC
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ec2messages
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - !Ref WorkloadSubnetAZ1
+      SecurityGroupIds:
+        - !Ref VPCEndpointSG
+
+  EC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${Environment}-EC2-SSM-Role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref EC2Role
+
+  TargetServer:
+    Type: AWS::EC2::Instance
+    DependsOn:
+      - WorkloadVPCTGWAttachment
+      - WorkloadReturnRoute
+      - SSMEndpoint
+      - SSMMessagesEndpoint
+      - EC2MessagesEndpoint
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: t3.micro
+      SubnetId: !Ref WorkloadSubnetAZ1
+      SecurityGroupIds:
+        - !Ref WorkloadSecurityGroup
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      KeyName: !If [HasKeyPair, !Ref EC2KeyPairName, !Ref 'AWS::NoValue']
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          yum update -y
+
+          # Install and configure PostgreSQL
+          dnf install -y postgresql15-server postgresql15
+          postgresql-setup --initdb
+          systemctl start postgresql
+          systemctl enable postgresql
+          sed -i "s/#listen_addresses = 'localhost'/listen_addresses = '*'/" /var/lib/pgsql/data/postgresql.conf
+          echo "host all all 10.200.0.0/16 md5" >> /var/lib/pgsql/data/pg_hba.conf
+          systemctl restart postgresql
+          sudo -u postgres psql -c "CREATE USER testuser WITH PASSWORD 'P0C_T3st_2024!';"
+          sudo -u postgres psql -c "CREATE DATABASE testdb OWNER testuser;"
+
+          # Install nginx for HTTP/HTTPS testing
+          dnf install -y nginx
+          systemctl start nginx
+          systemctl enable nginx
+
+          # Install MySQL/MariaDB for port 3306 testing
+          dnf install -y mariadb105-server
+          systemctl start mariadb
+          systemctl enable mariadb
+      Tags:
+        - Key: Name
+          Value: !Sub ${Environment}-Target-Server
+
+  # ===========================================================================
+  # OUTPUTS
+  # ===========================================================================
+
+Outputs:
+  TransitGatewayId:
+    Value: !Ref TransitGateway
+    Description: Transit Gateway ID
+
+  ClientVpnEndpointId:
+    Value: !Ref ClientVPNEndpoint
+    Description: Client VPN Endpoint ID
+
+  NetworkFirewallArn:
+    Value: !Ref NetworkFirewall
+    Description: Network Firewall ARN
+
+  DynamicRuleGroupArn:
+    Value: !GetAtt DynamicRuleGroup.RuleGroupArn
+    Description: Dynamic rule group ARN (managed by Lambda)
+
+  WorkloadEC2PrivateIp:
+    Value: !GetAtt TargetServer.PrivateIp
+    Description: Target EC2 private IP (dynamic - update DynamoDB GroupPermissions with this value)
+
+  GroupPermissionsTable:
+    Value: !Ref GroupPermissionsTable
+    Description: DynamoDB table for group-to-permission mappings
+
+  ActiveSessionsTable:
+    Value: !Ref ActiveSessionsTable
+    Description: DynamoDB table tracking active VPN sessions
+
+  RuleUpdateQueueUrl:
+    Value: !Ref RuleUpdateQueue
+    Description: SQS queue URL for rule updates
+
+  RootCAArn:
+    Value: !Ref RootCA
+    Description: ACM Private CA ARN
+
+  ServerCertificateArn:
+    Value: !GetAtt ServerCertificate.CertificateArn
+    Description: Server certificate ARN
+
+  ClientCertSecretName:
+    Value: POC-DynAccess/ClientCert
+    Description: Secrets Manager name for client certificate
+
+  ClientKeySecretName:
+    Value: POC-DynAccess/ClientKey
+    Description: Secrets Manager name for client private key
+
+  InspectionVPCId:
+    Value: !Ref InspectionVPC
+    Description: Inspection VPC ID
+
+  WorkloadVPCId:
+    Value: !Ref WorkloadVPC
+    Description: Workload VPC ID

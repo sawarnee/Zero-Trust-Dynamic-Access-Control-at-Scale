@@ -1,0 +1,643 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>VPN Access Control - Admin Panel</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #f5f7fa;
+            color: #1a2332;
+            line-height: 1.5;
+        }
+        .header {
+            background: #232f3e;
+            color: white;
+            padding: 16px 32px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .header h1 { font-size: 18px; font-weight: 500; }
+        .header .subtitle { font-size: 13px; color: #aab7c4; }
+        .container { max-width: 1200px; margin: 0 auto; padding: 24px; }
+
+        /* Status bar */
+        .status-bar {
+            background: white;
+            border: 1px solid #e1e4e8;
+            border-radius: 8px;
+            padding: 12px 20px;
+            margin-bottom: 24px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .status-bar .api-status { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+        .status-dot { width: 8px; height: 8px; border-radius: 50%; }
+        .status-dot.connected { background: #2ea44f; }
+        .status-dot.disconnected { background: #d73a49; }
+        .status-dot.loading { background: #dbab09; }
+
+        /* Group selector */
+        .group-panel {
+            background: white;
+            border: 1px solid #e1e4e8;
+            border-radius: 8px;
+            margin-bottom: 24px;
+            overflow: hidden;
+        }
+        .group-panel-header {
+            padding: 16px 20px;
+            border-bottom: 1px solid #e1e4e8;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .group-panel-header h2 { font-size: 16px; font-weight: 600; }
+        .group-tabs {
+            display: flex;
+            border-bottom: 1px solid #e1e4e8;
+            padding: 0 20px;
+            overflow-x: auto;
+        }
+        .group-tab {
+            padding: 12px 20px;
+            cursor: pointer;
+            font-size: 14px;
+            border-bottom: 2px solid transparent;
+            white-space: nowrap;
+            color: #586069;
+            transition: all 0.2s;
+        }
+        .group-tab:hover { color: #1a2332; background: #f6f8fa; }
+        .group-tab.active { color: #0366d6; border-bottom-color: #0366d6; font-weight: 500; }
+
+        /* Rules table */
+        .rules-section { padding: 20px; }
+        .rules-table { width: 100%; border-collapse: collapse; }
+        .rules-table th {
+            text-align: left;
+            padding: 10px 12px;
+            font-size: 12px;
+            font-weight: 600;
+            text-transform: uppercase;
+            color: #586069;
+            background: #f6f8fa;
+            border-bottom: 1px solid #e1e4e8;
+        }
+        .rules-table td {
+            padding: 12px;
+            border-bottom: 1px solid #e1e4e8;
+            font-size: 14px;
+        }
+        .rules-table tr:hover { background: #f6f8fa; }
+        .rules-table .actions { text-align: right; }
+
+        /* Buttons */
+        .btn {
+            padding: 8px 16px;
+            border-radius: 6px;
+            font-size: 13px;
+            font-weight: 500;
+            cursor: pointer;
+            border: 1px solid transparent;
+            transition: all 0.15s;
+        }
+        .btn-primary { background: #0366d6; color: white; border-color: #0366d6; }
+        .btn-primary:hover { background: #0256b9; }
+        .btn-danger { background: white; color: #d73a49; border-color: #d73a49; }
+        .btn-danger:hover { background: #ffeef0; }
+        .btn-secondary { background: white; color: #24292e; border-color: #e1e4e8; }
+        .btn-secondary:hover { background: #f6f8fa; }
+        .btn-success { background: #2ea44f; color: white; border-color: #2ea44f; }
+        .btn-success:hover { background: #2c974b; }
+        .btn-sm { padding: 4px 12px; font-size: 12px; }
+
+        /* Add rule form */
+        .add-rule-form {
+            background: #f6f8fa;
+            border: 1px solid #e1e4e8;
+            border-radius: 8px;
+            padding: 20px;
+            margin-top: 16px;
+            display: none;
+        }
+        .add-rule-form.visible { display: block; }
+        .form-row {
+            display: grid;
+            grid-template-columns: 2fr 1fr 1fr 1fr auto;
+            gap: 12px;
+            align-items: end;
+        }
+        .form-group { display: flex; flex-direction: column; gap: 4px; }
+        .form-group label { font-size: 12px; font-weight: 600; color: #586069; }
+        .form-group input, .form-group select {
+            padding: 8px 12px;
+            border: 1px solid #e1e4e8;
+            border-radius: 6px;
+            font-size: 14px;
+            background: white;
+        }
+        .form-group input:focus, .form-group select:focus {
+            outline: none;
+            border-color: #0366d6;
+            box-shadow: 0 0 0 3px rgba(3, 102, 214, 0.1);
+        }
+
+        /* Add group form */
+        .add-group-form {
+            background: #f6f8fa;
+            border: 1px solid #e1e4e8;
+            border-radius: 8px;
+            padding: 20px;
+            margin-bottom: 24px;
+            display: none;
+        }
+        .add-group-form.visible { display: block; }
+        .add-group-row {
+            display: grid;
+            grid-template-columns: 2fr 3fr auto;
+            gap: 12px;
+            align-items: end;
+        }
+
+        /* Toast notification */
+        .toast {
+            position: fixed;
+            bottom: 24px;
+            right: 24px;
+            padding: 12px 20px;
+            border-radius: 8px;
+            color: white;
+            font-size: 14px;
+            font-weight: 500;
+            transform: translateY(100px);
+            opacity: 0;
+            transition: all 0.3s;
+            z-index: 1000;
+        }
+        .toast.visible { transform: translateY(0); opacity: 1; }
+        .toast.success { background: #2ea44f; }
+        .toast.error { background: #d73a49; }
+        .toast.info { background: #0366d6; }
+
+        /* Empty state */
+        .empty-state {
+            text-align: center;
+            padding: 40px;
+            color: #586069;
+        }
+        .empty-state p { margin-top: 8px; font-size: 14px; }
+
+        /* Config section */
+        .config-section {
+            background: white;
+            border: 1px solid #e1e4e8;
+            border-radius: 8px;
+            padding: 16px 20px;
+            margin-bottom: 24px;
+        }
+        .config-section h3 { font-size: 14px; margin-bottom: 12px; }
+        .config-row { display: flex; gap: 12px; align-items: end; }
+        .config-row .form-group { flex: 1; }
+
+        /* Responsive */
+        @media (max-width: 768px) {
+            .form-row { grid-template-columns: 1fr; }
+            .add-group-row { grid-template-columns: 1fr; }
+            .config-row { flex-direction: column; }
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <div>
+            <h1>VPN Access Control — Admin Panel</h1>
+            <div class="subtitle">Manage per-group port-based access to workload resources</div>
+        </div>
+    </div>
+
+    <div class="container">
+        <!-- API Configuration -->
+        <div class="config-section">
+            <h3>API Configuration</h3>
+            <div class="config-row">
+                <div class="form-group">
+                    <label>API Gateway URL</label>
+                    <input type="text" id="apiUrl" placeholder="https://xxxxxxxx.execute-api.ap-south-1.amazonaws.com/prod">
+                </div>
+                <div class="form-group">
+                    <label>API Key (optional)</label>
+                    <input type="password" id="apiKey" placeholder="API key for authentication">
+                </div>
+                <button class="btn btn-primary" onclick="connectApi()">Connect</button>
+            </div>
+        </div>
+
+        <!-- Status bar -->
+        <div class="status-bar">
+            <div class="api-status">
+                <span class="status-dot disconnected" id="statusDot"></span>
+                <span id="statusText">Not connected — enter API URL above or use local mode</span>
+            </div>
+            <button class="btn btn-secondary btn-sm" onclick="useLocalMode()">Use Local Mode (DynamoDB Direct)</button>
+        </div>
+
+        <!-- Add Group -->
+        <div class="add-group-form" id="addGroupForm">
+            <div class="add-group-row">
+                <div class="form-group">
+                    <label>Group Name / ID</label>
+                    <input type="text" id="newGroupName" placeholder="e.g., Developers or UUID from SAML">
+                </div>
+                <div class="form-group">
+                    <label>Description</label>
+                    <input type="text" id="newGroupDesc" placeholder="e.g., Application development team">
+                </div>
+                <button class="btn btn-success" onclick="addGroup()">Create Group</button>
+            </div>
+        </div>
+
+        <!-- Group Panel -->
+        <div class="group-panel">
+            <div class="group-panel-header">
+                <h2>Access Rules by Group</h2>
+                <div style="display: flex; gap: 8px;">
+                    <button class="btn btn-secondary btn-sm" onclick="toggleAddGroup()">+ New Group</button>
+                    <button class="btn btn-secondary btn-sm" onclick="refreshData()">↻ Refresh</button>
+                </div>
+            </div>
+            <div class="group-tabs" id="groupTabs">
+                <!-- Populated dynamically -->
+            </div>
+            <div class="rules-section" id="rulesSection">
+                <div class="empty-state">
+                    <p>Select a group above to view and manage its access rules</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Toast -->
+    <div class="toast" id="toast"></div>
+
+    <script>
+        let groups = {};
+        let activeGroup = null;
+        let mode = 'local'; // 'api' or 'local'
+        let apiUrl = '';
+        let apiKey = '';
+
+        // --- Local mode: direct DynamoDB via AWS SDK ---
+        // For local mode, we store data in localStorage as a simulation
+        // In production, this would call the API Gateway
+
+        function useLocalMode() {
+            mode = 'local';
+            document.getElementById('statusDot').className = 'status-dot connected';
+            document.getElementById('statusText').textContent = 'Local mode — changes saved to browser (export to DynamoDB manually)';
+            loadLocalData();
+            showToast('Local mode active', 'info');
+        }
+
+        function connectApi() {
+            apiUrl = document.getElementById('apiUrl').value.trim();
+            apiKey = document.getElementById('apiKey').value.trim();
+            if (!apiUrl) {
+                showToast('Please enter API URL', 'error');
+                return;
+            }
+            mode = 'api';
+            document.getElementById('statusDot').className = 'status-dot loading';
+            document.getElementById('statusText').textContent = 'Connecting...';
+            fetchGroups();
+        }
+
+        async function fetchGroups() {
+            try {
+                const headers = { 'Content-Type': 'application/json' };
+                if (apiKey) headers['x-api-key'] = apiKey;
+
+                const resp = await fetch(`${apiUrl}/groups`, { headers });
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                const data = await resp.json();
+
+                groups = {};
+                data.groups.forEach(g => {
+                    groups[g.group_name] = {
+                        description: g.description || '',
+                        permissions: typeof g.permissions === 'string' ? JSON.parse(g.permissions) : g.permissions
+                    };
+                });
+
+                document.getElementById('statusDot').className = 'status-dot connected';
+                document.getElementById('statusText').textContent = `Connected — ${Object.keys(groups).length} groups loaded`;
+                renderGroupTabs();
+                showToast('Connected to API', 'success');
+            } catch (e) {
+                document.getElementById('statusDot').className = 'status-dot disconnected';
+                document.getElementById('statusText').textContent = `Connection failed: ${e.message}`;
+                showToast(`Failed: ${e.message}`, 'error');
+            }
+        }
+
+        function loadLocalData() {
+            const saved = localStorage.getItem('vpn-access-groups');
+            if (saved) {
+                groups = JSON.parse(saved);
+            } else {
+                // Default seed data
+                groups = {
+                    "Developers": {
+                        description: "Application developers",
+                        permissions: [
+                            { destination: "10.100.1.0/24", ports: [22, 80, 443], protocol: "tcp", description: "Workload Subnet - SSH/HTTP/HTTPS" }
+                        ]
+                    },
+                    "DBAdmins": {
+                        description: "Database administrators",
+                        permissions: [
+                            { destination: "10.100.1.0/24", ports: [5432, 3306], protocol: "tcp", description: "Workload Subnet - PostgreSQL/MySQL" }
+                        ]
+                    },
+                    "NetworkAdmins": {
+                        description: "Network team",
+                        permissions: [
+                            { destination: "10.100.1.0/24", ports: [22, 161], protocol: "tcp", description: "Workload Subnet - SSH/SNMP" }
+                        ]
+                    },
+                    "Auditors": {
+                        description: "Security auditors",
+                        permissions: [
+                            { destination: "10.100.1.0/24", ports: [443], protocol: "tcp", description: "Workload Subnet - HTTPS only" }
+                        ]
+                    }
+                };
+                saveLocalData();
+            }
+            renderGroupTabs();
+        }
+
+        function saveLocalData() {
+            localStorage.setItem('vpn-access-groups', JSON.stringify(groups));
+        }
+
+        async function saveGroup(groupName) {
+            if (mode === 'local') {
+                saveLocalData();
+                showToast('Saved locally', 'success');
+            } else {
+                try {
+                    const headers = { 'Content-Type': 'application/json' };
+                    if (apiKey) headers['x-api-key'] = apiKey;
+
+                    const resp = await fetch(`${apiUrl}/groups/${encodeURIComponent(groupName)}`, {
+                        method: 'PUT',
+                        headers,
+                        body: JSON.stringify({
+                            group_name: groupName,
+                            permissions: groups[groupName].permissions,
+                            description: groups[groupName].description
+                        })
+                    });
+                    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                    showToast('Saved to DynamoDB', 'success');
+                } catch (e) {
+                    showToast(`Save failed: ${e.message}`, 'error');
+                }
+            }
+        }
+
+        async function deleteGroupFromBackend(groupName) {
+            if (mode === 'local') {
+                saveLocalData();
+            } else {
+                try {
+                    const headers = { 'Content-Type': 'application/json' };
+                    if (apiKey) headers['x-api-key'] = apiKey;
+                    await fetch(`${apiUrl}/groups/${encodeURIComponent(groupName)}`, { method: 'DELETE', headers });
+                } catch (e) {
+                    showToast(`Delete failed: ${e.message}`, 'error');
+                }
+            }
+        }
+
+        // --- UI Rendering ---
+
+        function renderGroupTabs() {
+            const tabs = document.getElementById('groupTabs');
+            tabs.innerHTML = Object.keys(groups).map(name =>
+                `<div class="group-tab ${name === activeGroup ? 'active' : ''}" onclick="selectGroup('${name}')">${name}</div>`
+            ).join('');
+
+            if (activeGroup && groups[activeGroup]) {
+                renderRules(activeGroup);
+            } else if (Object.keys(groups).length > 0) {
+                selectGroup(Object.keys(groups)[0]);
+            }
+        }
+
+        function selectGroup(name) {
+            activeGroup = name;
+            renderGroupTabs();
+            renderRules(name);
+        }
+
+        function renderRules(groupName) {
+            const section = document.getElementById('rulesSection');
+            const perms = groups[groupName]?.permissions || [];
+
+            if (perms.length === 0) {
+                section.innerHTML = `
+                    <div class="empty-state">
+                        <p>No rules defined for <strong>${groupName}</strong></p>
+                        <p>Click "Add Rule" to grant access to resources</p>
+                    </div>
+                    <div style="text-align: center; margin-top: 16px;">
+                        <button class="btn btn-primary" onclick="showAddRuleForm()">+ Add Rule</button>
+                        <button class="btn btn-danger btn-sm" style="margin-left: 8px;" onclick="deleteGroup('${groupName}')">Delete Group</button>
+                    </div>
+                    <div class="add-rule-form" id="addRuleForm"></div>
+                `;
+                return;
+            }
+
+            let tableRows = perms.map((p, idx) => `
+                <tr>
+                    <td>${p.destination}</td>
+                    <td>${Array.isArray(p.ports) ? p.ports.join(', ') : p.ports}</td>
+                    <td>${p.protocol || 'tcp'}</td>
+                    <td>${p.description || '-'}</td>
+                    <td class="actions">
+                        <button class="btn btn-danger btn-sm" onclick="removeRule('${groupName}', ${idx})">Remove</button>
+                    </td>
+                </tr>
+            `).join('');
+
+            section.innerHTML = `
+                <table class="rules-table">
+                    <thead>
+                        <tr>
+                            <th>Destination (IP/CIDR)</th>
+                            <th>Ports</th>
+                            <th>Protocol</th>
+                            <th>Description</th>
+                            <th style="text-align:right">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>${tableRows}</tbody>
+                </table>
+                <div style="margin-top: 16px; display: flex; gap: 8px;">
+                    <button class="btn btn-primary" onclick="showAddRuleForm()">+ Add Rule</button>
+                    <button class="btn btn-danger btn-sm" onclick="deleteGroup('${groupName}')">Delete Group</button>
+                </div>
+                <div class="add-rule-form" id="addRuleForm"></div>
+            `;
+        }
+
+        function showAddRuleForm() {
+            const form = document.getElementById('addRuleForm');
+            form.className = 'add-rule-form visible';
+            form.innerHTML = `
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>Destination (IP/CIDR)</label>
+                        <input type="text" id="ruleDestination" placeholder="e.g., 10.100.1.50/32 or 10.100.0.0/16">
+                    </div>
+                    <div class="form-group">
+                        <label>Ports (comma-separated)</label>
+                        <input type="text" id="rulePorts" placeholder="e.g., 22, 80, 443">
+                    </div>
+                    <div class="form-group">
+                        <label>Protocol</label>
+                        <select id="ruleProtocol">
+                            <option value="tcp">TCP</option>
+                            <option value="udp">UDP</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>Description</label>
+                        <input type="text" id="ruleDescription" placeholder="e.g., Prod DB Server">
+                    </div>
+                    <button class="btn btn-success" onclick="addRule()">Add</button>
+                </div>
+            `;
+        }
+
+        function addRule() {
+            const dest = document.getElementById('ruleDestination').value.trim();
+            const portsStr = document.getElementById('rulePorts').value.trim();
+            const protocol = document.getElementById('ruleProtocol').value;
+            const desc = document.getElementById('ruleDescription').value.trim();
+
+            if (!dest || !portsStr) {
+                showToast('Destination and Ports are required', 'error');
+                return;
+            }
+
+            // Validate CIDR format
+            if (!/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\/\d{1,2}$/.test(dest)) {
+                showToast('Invalid CIDR format (e.g., 10.100.1.50/32)', 'error');
+                return;
+            }
+
+            const ports = portsStr.split(',').map(p => parseInt(p.trim())).filter(p => !isNaN(p) && p > 0 && p <= 65535);
+            if (ports.length === 0) {
+                showToast('Invalid port numbers', 'error');
+                return;
+            }
+
+            groups[activeGroup].permissions.push({
+                destination: dest,
+                ports: ports,
+                protocol: protocol,
+                description: desc
+            });
+
+            saveGroup(activeGroup);
+            renderRules(activeGroup);
+            showToast(`Rule added: ${dest} ports ${ports.join(',')}`, 'success');
+        }
+
+        function removeRule(groupName, index) {
+            if (!confirm('Remove this rule? Users will lose access on next connection.')) return;
+            groups[groupName].permissions.splice(index, 1);
+            saveGroup(groupName);
+            renderRules(groupName);
+            showToast('Rule removed', 'success');
+        }
+
+        function toggleAddGroup() {
+            const form = document.getElementById('addGroupForm');
+            form.classList.toggle('visible');
+        }
+
+        function addGroup() {
+            const name = document.getElementById('newGroupName').value.trim();
+            const desc = document.getElementById('newGroupDesc').value.trim();
+            if (!name) {
+                showToast('Group name is required', 'error');
+                return;
+            }
+            if (groups[name]) {
+                showToast('Group already exists', 'error');
+                return;
+            }
+            groups[name] = { description: desc, permissions: [] };
+            saveGroup(name);
+            document.getElementById('addGroupForm').classList.remove('visible');
+            document.getElementById('newGroupName').value = '';
+            document.getElementById('newGroupDesc').value = '';
+            renderGroupTabs();
+            selectGroup(name);
+            showToast(`Group "${name}" created`, 'success');
+        }
+
+        function deleteGroup(name) {
+            if (!confirm(`Delete group "${name}" and all its rules? This cannot be undone.`)) return;
+            delete groups[name];
+            deleteGroupFromBackend(name);
+            if (mode === 'local') saveLocalData();
+            activeGroup = Object.keys(groups)[0] || null;
+            renderGroupTabs();
+            showToast(`Group "${name}" deleted`, 'success');
+        }
+
+        function refreshData() {
+            if (mode === 'api') {
+                fetchGroups();
+            } else {
+                loadLocalData();
+                showToast('Refreshed', 'info');
+            }
+        }
+
+        function showToast(message, type) {
+            const toast = document.getElementById('toast');
+            toast.textContent = message;
+            toast.className = `toast ${type} visible`;
+            setTimeout(() => { toast.className = 'toast'; }, 3000);
+        }
+
+        // --- Export functionality ---
+        function exportForDynamoDB() {
+            const items = Object.entries(groups).map(([name, data]) => ({
+                group_name: { S: name },
+                permissions: { S: JSON.stringify(data.permissions) },
+                description: { S: data.description || '' }
+            }));
+            const blob = new Blob([JSON.stringify(items, null, 2)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url; a.download = 'group-permissions-dynamodb.json'; a.click();
+            showToast('Exported for DynamoDB', 'success');
+        }
+
+        // Initialize
+        useLocalMode();
+    </script>
+</body>
+</html>

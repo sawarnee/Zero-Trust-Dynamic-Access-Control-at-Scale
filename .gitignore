@@ -1,0 +1,29 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Secrets & credentials
+*.pem
+*.key
+*.ovpn
+saml-metadata.xml
+
+# Lambda layer build artifacts
+lambda-layer/
+cryptography-layer.zip
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.backup
+
+# Temporary
+*.tmp
+*.bak
